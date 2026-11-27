@@ -427,21 +427,26 @@ async function getBalance(user) {
 }
 }
 
-// 查找 page/info 返回数据中的 turntablecom 组件
-function findComponentNoInData(data, targetName) {
+// 查找 page/info 返回数据中的抽奖组件 (turntablecom / drawcom / lotterycom 等)
+function findComponentNoInData(data, targetNames = ['turntablecom', 'drawcom', 'lotterycom']) {
     if (!data || typeof data !== 'object') return null;
+    const names = Array.isArray(targetNames) ? targetNames : [targetNames];
     if (Array.isArray(data)) {
         for (const item of data) {
-            const matched = findComponentNoInData(item, targetName);
+            const matched = findComponentNoInData(item, names);
             if (matched) return matched;
         }
         return null;
     }
-    if (data.comName === targetName && data.data?.component_no) {
+    if (names.includes(data.comName) && data.data?.component_no) {
         return data.data.component_no;
     }
+    // 直接有 component_no 且属于抽奖组件类型
+    if (data.component_no && names.includes(data.component_type)) {
+        return data.component_no;
+    }
     for (const key of Object.keys(data)) {
-        const matched = findComponentNoInData(data[key], targetName);
+        const matched = findComponentNoInData(data[key], names);
         if (matched) return matched;
     }
     return null;
@@ -451,39 +456,43 @@ function findComponentNoInData(data, targetName) {
 async function getLotteryConfigs(user) {
     try {
         const ua = user['user-agent'] || DEFAULT_UA;
+        // L0mine 是珑珠会员中心个人主页配置，Bucode 固定必须为 L00602
         const opts = {
             url: "https://gw2c-hw-open.longfor.com/supera/member/api/bff/pages/v1_26_0/publicApi/v1/pageConfig",
             headers: {
                 'User-Agent': ua,
                 'X-LF-Api-Version': 'v1_26_0',
-                'X-LF-Bucode': user['x-lf-bu-code'] || 'L00602'
+                'X-LF-Bucode': 'L00602'
             },
             type: 'post',
             dataType: "json",
             body: {
                 "pageCode": "L0mine"
             }
-    };
-    const res = await fetch(opts);
-    if (res?.data?.components) {
-        const components = res.data.components;
-        for (const comp of components) {
-            if (!comp.children || !Array.isArray(comp.children)) continue;
-            for (const child of comp.children) {
-                    if (child.taskName === '会员页抽奖' && typeof child.jumpUrl === 'string') {
+        };
+        const res = await fetch(opts);
+        if (res?.data?.components) {
+            const components = res.data.components;
+            for (const comp of components) {
+                if (!comp.children || !Array.isArray(comp.children)) continue;
+                for (const child of comp.children) {
+                    const isLottery = (child.taskName && /抽奖/.test(child.taskName)) || (typeof child.jumpUrl === 'string' && child.jumpUrl.includes('llt.longfor.com'));
+                    if (isLottery && typeof child.jumpUrl === 'string') {
                         const url = child.jumpUrl;
                         const match = url.match(/llt\.longfor\.com\/([^\/]+)\/([^\/]+)\//);
                         if (match) {
                             const activity_no = match[1];
                             const page_no = match[2];
                             const pageInfoUrl = `https://gw2c-hw-open.longfor.com/llt-gateway-prod/api/v1/page/info?activityNo=${activity_no}&pageNo=${page_no}`;
+                            // 抽奖网关 llt-gateway-prod 专属 API Key，不可被用户抓包中其他模块 key 覆盖
+                            const lltGaiaKey = '2f9e3889-91d9-4684-8ff5-24d881438eaf';
                             const pageInfoRes = await fetch({
                                 url: pageInfoUrl,
                                 headers: {
                                     'User-Agent': ua,
                                     'Host': 'gw2c-hw-open.longfor.com',
                                     'cookie': user.cookie,
-                                    'X-Gaia-Api-Key': user['x-gaia-api-key'] || '2f9e3889-91d9-4684-8ff5-24d881438eaf'
+                                    'X-Gaia-Api-Key': lltGaiaKey
                                 },
                                 type: 'get',
                                 dataType: 'json'
@@ -497,10 +506,12 @@ async function getLotteryConfigs(user) {
                                     $.log(`⚠️ info 字段解析失败: ${e.message}`);
                                 }
                             }
-                            const component_no = findComponentNoInData(searchData, 'turntablecom');
+                            const component_no = findComponentNoInData(searchData);
                             if (component_no) {
+                                $.log(`🎉 获取最新抽奖配置成功: activity_no=${activity_no}, component_no=${component_no}\n`);
                                 return [{ activity_no, component_no }];
                             }
+                            $.log(`ℹ️ 获取抽奖配置完成(回退pageNo): activity_no=${activity_no}, component_no=${page_no}\n`);
                             return [{ activity_no, component_no: page_no }];
                         }
                     }
