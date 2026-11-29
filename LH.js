@@ -476,8 +476,10 @@ async function getLotteryConfigs(user) {
             for (const comp of components) {
                 if (!comp.children || !Array.isArray(comp.children)) continue;
                 for (const child of comp.children) {
-                    const isLottery = (child.taskName && /抽奖/.test(child.taskName)) || (typeof child.jumpUrl === 'string' && child.jumpUrl.includes('llt.longfor.com'));
-                    if (isLottery && typeof child.jumpUrl === 'string') {
+                    // 必须同时满足：任务名包含“抽奖” 且 跳转链接是 llt 抽奖域名，防止误抓其他非抽奖营销活动
+                    const isLotteryName = child.taskName && /抽奖/.test(child.taskName);
+                    const isLotteryUrl = typeof child.jumpUrl === 'string' && child.jumpUrl.includes('llt.longfor.com');
+                    if (isLotteryName && isLotteryUrl) {
                         const url = child.jumpUrl;
                         const match = url.match(/llt\.longfor\.com\/([^\/]+)\/([^\/]+)\//);
                         if (match) {
