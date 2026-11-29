@@ -22,11 +22,15 @@ const activityNos = [
     '11111111111736501868255956070000'   // 第二个活动编号
 ];
 let lotteryConfigs = [
-    { activity_no: 'AP26A052Q8CDQZMJ', component_no: 'C311908N01I94VR9' }
+    { activity_no: 'AP26W103O075UXPC', component_no: 'CD14E44948S9WIO8' }
 ];
 
-// 统一缺省设备 User-Agent（保持微信小程序标准环境指纹一致性）
-const DEFAULT_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.54(0x1800362f) NetType/WIFI Language/zh_CN miniProgram/wx50282644351869da';
+// 龙湖 App 专属 User-Agent（抽奖签到与抽奖等 App 专属功能使用，严格匹配 supera 客户端指纹）
+const DEFAULT_APP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 &MAIAWebKit_iOS_com.longfor.supera_1.31.1_202611201055_Default_3.3.1.0';
+
+// 微信小程序 User-Agent（每日签到等小程序功能使用）
+const DEFAULT_MP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.54(0x1800362f) NetType/WIFI Language/zh_CN miniProgram/wx50282644351869da';
+const DEFAULT_UA = DEFAULT_MP_UA;
 
 // 获取 userCookie
 const userCookie = $.toObj($.isNode() ? process.env[ckName] : $.getdata(ckName)) || [];
@@ -210,35 +214,41 @@ async function main() {
             }
         }
 
-        // 抽奖签到
+        // 抽奖签到 (APP专属功能)
         async function lotterySignin(user) {
             try {
-                const ua = user['user-agent'] || DEFAULT_UA;
-                const buCode = user['x-lf-bu-code'] || 'C20400';
-                const channel = user['x-lf-channel'] || 'C2';
-                const gaiaKey = user['x-gaia-api-key'] || '2f9e3889-91d9-4684-8ff5-24d881438eaf';
-                const authToken = user['x-lf-usertoken'] || user.token;
+                // 抽奖签到为 App 专属功能，采用 App 专属 UA 与 L0 珑珠渠道
+                const ua = (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '')) || DEFAULT_APP_UA;
+                const buCode = 'L00602';
+                const channel = 'L0';
+                const gaiaKey = '2f9e3889-91d9-4684-8ff5-24d881438eaf';
+                const authToken = user['authtoken'] || user['x-lf-usertoken'] || user.token;
 
                 for (const config of lotteryConfigs) {
                     const { activity_no: activityNo, component_no: componentNo } = config;
                     const headers = {
-                        'cookie': user.cookie,
-                        'Referer': 'https://llt.longfor.com/',
-                        'Origin': 'https://llt.longfor.com',
-                        'User-Agent': ua,
-                        'bucode': buCode,
-                        'x-gaia-api-key': gaiaKey,
+                        'Host': 'gw2c-hw-open.longfor.com',
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json, text/plain, */*',
                         'channel': channel,
+                        'bucode': buCode,
                         'authtoken': authToken,
-                        'token': user.token,
-                        'accept': 'application/json, text/plain, */*'
+                        'x-gaia-api-key': gaiaKey,
+                        'Origin': 'https://llt.longfor.com',
+                        'Referer': 'https://llt.longfor.com/',
+                        'User-Agent': ua,
+                        'X-LF-DXRisk-Source': '2', // App 端风控源为 2
+                        'Sec-Fetch-Site': 'same-site',
+                        'Sec-Fetch-Mode': 'cors',
+                        'Sec-Fetch-Dest': 'empty',
+                        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+                        'Connection': 'keep-alive'
                     };
-                    // 动态使用抓包获得的 DXRisk Token，移除硬编码凭据
+                    if (user.cookie) {
+                        headers['Cookie'] = user.cookie;
+                    }
                     if (user['x-lf-dxrisk-token']) {
                         headers['X-LF-DXRisk-Token'] = user['x-lf-dxrisk-token'];
-                    }
-                    if (user['x-lf-dxrisk-source']) {
-                        headers['X-LF-DXRisk-Source'] = user['x-lf-dxrisk-source'];
                     }
                     if (user['x-lf-dxrisk-captcha-token']) {
                         headers['X-LF-DXRisk-Captcha-Token'] = user['x-lf-dxrisk-captcha-token'];
@@ -259,7 +269,7 @@ async function main() {
                     if (riskCheck.isRisk) {
                         $.log(`⚠️ 抽奖签到风控拦截: ${riskCheck.msg}\n`);
                     } else if (res?.code === '0000') {
-                        $.log(`✅ 抽奖签到: 成功, 获得 ${res?.data?.chance || 0} 次抽奖机会\n`);
+                        $.log(`✅ 抽奖签到: 成功, 获得 ${res?.data?.chance ?? 1} 次抽奖机会\n`);
                     } else {
                         $.log(`ℹ️ 抽奖签到: ${res?.message || '未获取到有效状态'}\n`);
                     }
@@ -269,73 +279,78 @@ async function main() {
                     await $.wait(delaySec * 1000);
                 }
             } catch (e) {
-            $.log(`⛔️ 抽奖签到失败！${e.message || e}\n`);
+                $.log(`⛔️ 抽奖签到失败！${e.message || e}\n`);
+            }
         }
-    }
 
-// 抽奖
-async function lotteryClock(user) {
-        try {
-            const ua = user['user-agent'] || DEFAULT_UA;
-            const buCode = user['x-lf-bu-code'] || 'C20400';
-            const channel = user['x-lf-channel'] || 'C2';
-            const gaiaKey = user['x-gaia-api-key'] || '2f9e3889-91d9-4684-8ff5-24d881438eaf';
-            const authToken = user['x-lf-usertoken'] || user.token;
+        // 抽奖 (APP专属功能)
+        async function lotteryClock(user) {
+            try {
+                const ua = (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '')) || DEFAULT_APP_UA;
+                const buCode = 'L00602';
+                const channel = 'L0';
+                const gaiaKey = '2f9e3889-91d9-4684-8ff5-24d881438eaf';
+                const authToken = user['authtoken'] || user['x-lf-usertoken'] || user.token;
 
-            for (const config of lotteryConfigs) {
-                const { activity_no: activityNo, component_no: componentNo } = config;
-                const headers = {
-                    'cookie': user.cookie,
-                    'Referer': 'https://llt.longfor.com/',
-                    'Origin': 'https://llt.longfor.com',
-                    'User-Agent': ua,
-                    'bucode': buCode,
-                    'x-gaia-api-key': gaiaKey,
-                    'channel': channel,
-                    'authtoken': authToken,
-                    'token': user.token,
-                    'accept': 'application/json, text/plain, */*'
-                };
-                // 动态使用抓包获得的 DXRisk Token，移除硬编码凭据
-                if (user['x-lf-dxrisk-token']) {
-                    headers['X-LF-DXRisk-Token'] = user['x-lf-dxrisk-token'];
-                }
-                if (user['x-lf-dxrisk-source']) {
-                    headers['X-LF-DXRisk-Source'] = user['x-lf-dxrisk-source'];
-                }
-                if (user['x-lf-dxrisk-captcha-token']) {
-                    headers['X-LF-DXRisk-Captcha-Token'] = user['x-lf-dxrisk-captcha-token'];
-                }
-
-                const opts = {
-                    url: "https://gw2c-hw-open.longfor.com/llt-gateway-prod/api/v1/activity/auth/lottery/click",
-                    headers: headers,
-                    type: 'post',
-                    dataType: "json",
-                    body: {
-                        "activity_no": activityNo,
-                    "batch_no": "",
-                        "component_no": componentNo
+                for (const config of lotteryConfigs) {
+                    const { activity_no: activityNo, component_no: componentNo } = config;
+                    const headers = {
+                        'Host': 'gw2c-hw-open.longfor.com',
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json, text/plain, */*',
+                        'channel': channel,
+                        'bucode': buCode,
+                        'authtoken': authToken,
+                        'x-gaia-api-key': gaiaKey,
+                        'Origin': 'https://llt.longfor.com',
+                        'Referer': 'https://llt.longfor.com/',
+                        'User-Agent': ua,
+                        'X-LF-DXRisk-Source': '2', // App 端风控源为 2
+                        'Sec-Fetch-Site': 'same-site',
+                        'Sec-Fetch-Mode': 'cors',
+                        'Sec-Fetch-Dest': 'empty',
+                        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+                        'Connection': 'keep-alive'
+                    };
+                    if (user.cookie) {
+                        headers['Cookie'] = user.cookie;
                     }
-                };
-                const res = await fetch(opts);
-                const riskCheck = checkRiskOrError(res, "抽奖");
-                if (riskCheck.isRisk) {
-                    $.log(`⚠️ 抽奖接口风控拦截: ${riskCheck.msg}\n`);
-                } else if (res?.code === '0000') {
-                    $.log(`🎉 抽奖成功: 获得 ${res?.data?.prize_name || '奖品'}\n`);
-                } else {
-                    $.log(`ℹ️ 抽奖: ${res?.message || '未中奖或抽奖机会不足'}\n`);
-                }
+                    if (user['x-lf-dxrisk-token']) {
+                        headers['X-LF-DXRisk-Token'] = user['x-lf-dxrisk-token'];
+                    }
+                    if (user['x-lf-dxrisk-captcha-token']) {
+                        headers['X-LF-DXRisk-Captcha-Token'] = user['x-lf-dxrisk-captcha-token'];
+                    }
 
-                const delaySec = Math.floor(Math.random() * 3) + 2;
-                $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
-                await $.wait(delaySec * 1000);
+                    const opts = {
+                        url: "https://gw2c-hw-open.longfor.com/llt-gateway-prod/api/v1/activity/auth/lottery/click",
+                        headers: headers,
+                        type: 'post',
+                        dataType: "json",
+                        body: {
+                            "activity_no": activityNo,
+                            "batch_no": "",
+                            "component_no": componentNo
+                        }
+                    };
+                    const res = await fetch(opts);
+                    const riskCheck = checkRiskOrError(res, "抽奖");
+                    if (riskCheck.isRisk) {
+                        $.log(`⚠️ 抽奖接口风控拦截: ${riskCheck.msg}\n`);
+                    } else if (res?.code === '0000') {
+                        $.log(`🎉 抽奖成功: 获得 ${res?.data?.prize_name || '奖品'}\n`);
+                    } else {
+                        $.log(`ℹ️ 抽奖: ${res?.message || '未中奖或抽奖机会不足'}\n`);
+                    }
+
+                    const delaySec = Math.floor(Math.random() * 3) + 2;
+                    $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
+                    await $.wait(delaySec * 1000);
+                }
+            } catch (e) {
+                $.log(`⛔️ 抽奖失败！${e.message || e}\n`);
+            }
         }
-    } catch (e) {
-        $.log(`⛔️ 抽奖失败！${e.message || e}\n`);
-    }
-}
 
 // 查询用户信息
 async function getUserInfo(user) {
@@ -455,7 +470,7 @@ function findComponentNoInData(data, targetNames = ['turntablecom', 'drawcom', '
 // 动态获取抽奖配置
 async function getLotteryConfigs(user) {
     try {
-        const ua = user['user-agent'] || DEFAULT_UA;
+        const ua = (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '')) || DEFAULT_APP_UA;
         // L0mine 是珑珠会员中心个人主页配置，Bucode 固定必须为 L00602
         const opts = {
             url: "https://gw2c-hw-open.longfor.com/supera/member/api/bff/pages/v1_26_0/publicApi/v1/pageConfig",
@@ -534,32 +549,39 @@ async function getCookie() {
         if ($request && $request.method === 'OPTIONS') return;
 
         const header = ObjectKeys2LowerCase($request.headers);
-        if (!header.cookie) throw new Error("获取Cookie错误，值为空");
+        const authToken = header.token || header.authtoken || header['x-lf-usertoken'];
+        if (!header.cookie && !authToken) throw new Error("获取Cookie错误，缺少有效凭据");
+
+        const isApp = header['user-agent'] && header['user-agent'].includes('supera');
 
         const newData = {
-            "userName": header.token || "龙湖用户",
+            "userName": authToken || "龙湖用户",
+            'token': authToken || '',
+            'authtoken': authToken || '',
+            'x-lf-usertoken': authToken || '',
             'x-lf-dxrisk-token': header['x-lf-dxrisk-token'] || '',
-            "x-lf-channel": header['x-lf-channel'] || 'C2',
-            "token": header.token,
-            'x-lf-usertoken': header['x-lf-usertoken'] || header.token,
-            "cookie": header.cookie,
-            "x-lf-bu-code": header['x-lf-bu-code'] || 'C20400',
+            "x-lf-channel": header['channel'] || header['x-lf-channel'] || (isApp ? 'L0' : 'C2'),
+            "cookie": header.cookie || '',
+            "x-lf-bu-code": header['bucode'] || header['x-lf-bu-code'] || (isApp ? 'L00602' : 'C20400'),
             "x-gaia-api-key": header['x-gaia-api-key'] || '',
-            'x-lf-dxrisk-source': header['x-lf-dxrisk-source'] || '5',
-            'user-agent': header['user-agent'] || DEFAULT_UA
+            'x-lf-dxrisk-source': header['x-lf-dxrisk-source'] || (isApp ? '2' : '5'),
+            'user-agent': header['user-agent'] || (isApp ? DEFAULT_APP_UA : DEFAULT_MP_UA)
         };
+        if (isApp) {
+            newData['app-user-agent'] = header['user-agent'];
+        }
         if (header['x-lf-dxrisk-captcha-token']) {
             newData['x-lf-dxrisk-captcha-token'] = header['x-lf-dxrisk-captcha-token'];
         }
 
-        const index = userCookie.findIndex(e => e.token === newData.token);
+        const index = userCookie.findIndex(e => (newData.token && e.token === newData.token) || (newData.cookie && e.cookie === newData.cookie));
         if (index !== -1) {
             userCookie[index] = { ...userCookie[index], ...newData };
         } else {
             userCookie.push(newData);
         }
         $.setjson(userCookie, ckName);
-        $.msg($.name, `🎉获取Cookie成功!`, `已同步保存最新设备与风控凭据`);
+        $.msg($.name, `🎉获取Cookie成功!`, `已同步保存最新设备与风控凭据${isApp ? '(App端)' : '(小程序端)'}`);
     } catch (e) {
         throw e;
     }
