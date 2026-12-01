@@ -108,36 +108,46 @@ async function main() {
             $.title = "";
             $.avatar = "";
 
-            // 1. 每日签到
-            const reward_num = await signin(user);
+            // 1. 预热会话：先查询用户信息（校验登录态并模拟正常打开个人页）
+            const userInfo = await getUserInfo(user);
 
             if ($.ckStatus) {
-                // 2. 动态获取抽奖配置
+                // 2. 预热会话：动态获取页面与抽奖配置
                 const newLotteryConfigs = await getLotteryConfigs(user);
                 if (newLotteryConfigs && newLotteryConfigs.length > 0) {
                     lotteryConfigs = newLotteryConfigs;
                 }
 
-                // 3. 抽奖签到
-                await lotterySignin(user);
+                // 预热后短暂随机等待，避免冷启动毫秒级直打风控接口
+                const warmupDelay = Math.floor(Math.random() * 2) + 2;
+                $.log(`⏳ 会话预热完成，等待 ${warmupDelay} 秒后执行签到...`);
+                await $.wait(warmupDelay * 1000);
 
-                // 4. 抽奖
-                await lotteryClock(user);
+                // 3. 每日签到
+                const reward_num = await signin(user);
 
-                // 5. 查询用户信息
-                const userInfo = await getUserInfo(user);
-                const nick_name = userInfo?.nick_name || userName;
-                const growth_value = userInfo?.growth_value ?? '-';
-                const level = userInfo?.level ?? '-';
-                const head_portrait = userInfo?.head_portrait || "";
+                if ($.ckStatus) {
+                    // 4. 抽奖签到
+                    await lotterySignin(user);
 
-                // 6. 查询珑珠余额
-                const balanceInfo = await getBalance(user);
-                const balance = balanceInfo?.balance ?? '-';
+                    // 5. 抽奖
+                    await lotteryClock(user);
 
-                $.avatar = head_portrait;
-                $.title = `本次运行共获得 ${reward_num || 0} 积分`;
-                DoubleLog(`当前用户: ${nick_name}\n成长值: ${growth_value}  等级: V${level}  珑珠: ${balance}`);
+                    // 6. 查询最新珑珠余额
+                    const balanceInfo = await getBalance(user);
+                    const balance = balanceInfo?.balance ?? '-';
+
+                    const nick_name = userInfo?.nick_name || userName;
+                    const growth_value = userInfo?.growth_value ?? '-';
+                    const level = userInfo?.level ?? '-';
+                    const head_portrait = userInfo?.head_portrait || "";
+
+                    $.avatar = head_portrait;
+                    $.title = `本次运行共获得 ${reward_num || 0} 积分`;
+                    DoubleLog(`当前用户: ${nick_name}\n成长值: ${growth_value}  等级: V${level}  珑珠: ${balance}`);
+                } else {
+                    DoubleLog(`⛔️ 「${userName}」凭证失效或请求异常！`);
+                }
             } else {
                 DoubleLog(`⛔️ 「${userName}」凭证失效或请求异常！`);
             }
@@ -161,10 +171,10 @@ async function main() {
 async function signin(user) {
     try {
         const results = [];
-        const ua = user['mp-user-agent'] || user['user-agent'] || DEFAULT_UA;
+        // 严格保持最新抓包的 UA、x-lf-dxrisk-source 与 x-lf-dxrisk-token 同源绑定，避免拆散混搭触发风控
+        const ua = user['user-agent'] || DEFAULT_UA;
         const isAppUA = ua.includes('supera');
-        // 保证 UA 与风控源严格一致：App 端为 2，小程序端为 5
-        const dxRiskSource = isAppUA ? '2' : (user['x-lf-dxrisk-source'] === '2' ? '5' : (user['x-lf-dxrisk-source'] || '5'));
+        const dxRiskSource = user['x-lf-dxrisk-source'] || (isAppUA ? '2' : '5');
         const buCode = user['x-lf-bu-code'] || 'C20400';
         const channel = user['x-lf-channel'] || 'C2';
         const gaiaKey = user['x-gaia-api-key'] || 'd1eb973c-64ec-4dbe-b23b-22c8117c4e8e';
@@ -667,8 +677,9 @@ async function Request(t) {
     try {
         if (!t?.url) throw new Error("[发送请求] 缺少 url 参数");
         let { url: o, type: e, headers: r = {}, body: s, params: a, dataType: n = "form", resultType: u = "data" } = t;
+        const qs = a ? $.queryStr(a) : "";
         const p = e ? e?.toLowerCase() : "body" in t ? "post" : "get",
-            c = o.concat("post" === p ? "?" + $.queryStr(a) : ""),
+            c = o.concat("post" === p && qs ? "?" + qs : ""),
             i = t.timeout ? $.isSurge() ? t.timeout / 1e3 : t.timeout : 1e4;
         "json" === n && (r["Content-Type"] = "application/json;charset=UTF-8");
         const y = s && "form" == n ? $.queryStr(s) : $.toStr(s);
