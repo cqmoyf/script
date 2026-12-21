@@ -43,6 +43,102 @@ $.doFlag = { "true": "✅", "false": "⛔️" };
 
 const baseUrl = "";
 const _headers = {};
+const dailyStateKey = "lhtj_daily_state";
+let currentUser = null;
+
+// 获取本地当日日期 YYYY-MM-DD
+function getTodayDate() {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+// 读取今日任务完成状态（跨日自动重置）
+function loadDailyState() {
+    const today = getTodayDate();
+    const saved = $.getjson(dailyStateKey, null);
+    if (saved && saved.date === today && saved.accounts && typeof saved.accounts === 'object') {
+        return saved;
+    }
+    return { date: today, accounts: {} };
+}
+
+// 持久化今日任务完成状态
+function saveDailyState(state) {
+    try {
+        $.setjson(state, dailyStateKey);
+    } catch (e) {
+        $.log(`⚠️ 保存今日状态失败: ${e.message || e}`);
+    }
+}
+
+// 获取账号稳定标识
+function getAccountId(user, index) {
+    return user.token || user.authtoken || user['x-lf-usertoken'] || user.userName || `account_${index}`;
+}
+
+// 获取或初始化单个账号的今日状态
+function getAccountState(dailyState, accountId) {
+    if (!dailyState.accounts[accountId]) {
+        dailyState.accounts[accountId] = {
+            signedActivities: [],
+            lotterySigned: false,
+            lotteryClicked: false
+        };
+    }
+    const acc = dailyState.accounts[accountId];
+    if (!Array.isArray(acc.signedActivities)) acc.signedActivities = [];
+    return acc;
+}
+
+// Fisher-Yates 随机打乱数组（打破固定活动顺序）
+function shuffleArray(arr) {
+    const list = [...arr];
+    for (let i = list.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [list[i], list[j]] = [list[j], list[i]];
+    }
+    return list;
+}
+
+// 会话级动态合并 Set-Cookie（自动刷新阿里云 WAF acw_tc 等临时会话 Cookie）
+function mergeCookie(oldCookie, setCookieHeader) {
+    if (!setCookieHeader) return oldCookie || '';
+    const cookieMap = new Map();
+    if (oldCookie && typeof oldCookie === 'string') {
+        for (const pair of oldCookie.split(';')) {
+            const idx = pair.indexOf('=');
+            if (idx > 0) {
+                const k = pair.slice(0, idx).trim();
+                const v = pair.slice(idx + 1).trim();
+                if (k) cookieMap.set(k, v);
+            }
+        }
+    }
+    const rawList = Array.isArray(setCookieHeader)
+        ? setCookieHeader
+        : String(setCookieHeader).split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
+    const attrBlacklist = new Set(['path', 'domain', 'expires', 'max-age', 'httponly', 'secure', 'samesite', 'priority', 'partitioned']);
+    let updated = false;
+    for (const item of rawList) {
+        const firstPart = String(item).split(';')[0].trim();
+        const idx = firstPart.indexOf('=');
+        if (idx > 0) {
+            const k = firstPart.slice(0, idx).trim();
+            const v = firstPart.slice(idx + 1).trim();
+            if (k && !attrBlacklist.has(k.toLowerCase())) {
+                if (cookieMap.get(k) !== v) {
+                    cookieMap.set(k, v);
+                    updated = true;
+                }
+            }
+        }
+    }
+    if (!updated) return oldCookie || '';
+    return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
 
 // 检查响应中的风控或异常状态
 function checkRiskOrError(res, actionName = "") {
@@ -82,6 +178,14 @@ const fetch = async (o) => {
         if (typeof o === 'string') o = { url: o };
         if (o?.url?.startsWith("/") || o?.url?.startsWith(":")) o.url = baseUrl + o.url;
         const res = await Request({ ...o, headers: o.headers || _headers, url: o.url });
+        // 会话级动态透传 Set-Cookie（刷新最新 acw_tc 等 WAF Cookie 给后续接口）
+        if (currentUser && res && res._setCookie) {
+            const merged = mergeCookie(currentUser.cookie, res._setCookie);
+            if (merged && merged !== currentUser.cookie) {
+                currentUser.cookie = merged;
+                debug(merged, 'cookie-updated');
+            }
+        }
         debug(res, o?.url?.replace(/\/+$/, '').substring(o?.url?.lastIndexOf('/') + 1));
         if (res?.message && /登录已过期|用户未登录/.test(res.message)) {
             throw new Error(`用户登录凭证已过期`);
@@ -99,10 +203,48 @@ async function main() {
         if (!userCookie || !userCookie.length) throw new Error("找不到可用的帐户，请配置环境变量或通过抓包获取数据");
         $.log(`⚙️ 发现 ${userCookie.length} 个帐户\n`);
 
+        const dailyState = loadDailyState();
+        const today = dailyState.date;
+
+        // 快速预检：若全部账号今日均已完成，直接跳过以实现 0 请求零打扰
+        const hasPendingAccount = userCookie.some((u, idx) => {
+            const accState = getAccountState(dailyState, getAccountId(u, idx));
+            const pendingActs = activityNos.filter(no => !accState.signedActivities.includes(no));
+            return pendingActs.length > 0 || !accState.lotterySigned || !accState.lotteryClicked;
+        });
+
+        if (!hasPendingAccount) {
+            $.log(`✅ 所有账号今日(${today})签到与抽奖均已完成，自动跳过以降低风控风险`);
+            return;
+        }
+
+        // 启动随机抖动 3~12 秒（打破 Cron 精确整秒触发特征，同时兼顾圈X执行超时上限）
+        const startJitter = Math.floor(Math.random() * 10) + 3;
+        $.log(`🎲 防周期风控随机延迟启动 ${startJitter} 秒...\n`);
+        await $.wait(startJitter * 1000);
+
+        let executedCount = 0;
         for (let i = 0; i < userCookie.length; i++) {
-            const user = userCookie[i];
+            const user = { ...userCookie[i] }; // 浅拷贝避免会话级 Cookie 覆盖持久化结构
             const userName = user.userName || user.nick_name || `账号${i + 1}`;
-            $.log(`🚀 【${userName}】开始执行任务`);
+            const accountId = getAccountId(user, i);
+            const accState = getAccountState(dailyState, accountId);
+            const pendingActivities = activityNos.filter(no => !accState.signedActivities.includes(no));
+
+            if (pendingActivities.length === 0 && accState.lotterySigned && accState.lotteryClicked) {
+                $.log(`✅ 【${userName}】今日(${today})签到与抽奖已全部完成，自动跳过\n`);
+                continue;
+            }
+
+            if (executedCount > 0) {
+                const accountDelay = Math.floor(Math.random() * 4) + 4;
+                $.log(`💤 防风控冷却：休眠 ${accountDelay} 秒后切换到下一个账号...\n`);
+                await $.wait(accountDelay * 1000);
+            }
+            executedCount++;
+
+            currentUser = user;
+            $.log(`🚀 【${userName}】开始执行任务 (待签活动: ${pendingActivities.length}/${activityNos.length}, 抽奖签到: ${accState.lotterySigned ? '已完成' : '待执行'}, 抽奖: ${accState.lotteryClicked ? '已完成' : '待执行'})`);
             $.notifyMsg = [];
             $.ckStatus = true;
             $.title = "";
@@ -112,7 +254,7 @@ async function main() {
             const userInfo = await getUserInfo(user);
 
             if ($.ckStatus) {
-                // 2. 预热会话：动态获取页面与抽奖配置
+                // 2. 预热会话：动态获取页面与抽奖配置（同时刷新 gw2c-hw-open 域名最新 WAF acw_tc）
                 const newLotteryConfigs = await getLotteryConfigs(user);
                 if (newLotteryConfigs && newLotteryConfigs.length > 0) {
                     lotteryConfigs = newLotteryConfigs;
@@ -120,18 +262,31 @@ async function main() {
 
                 // 预热后短暂随机等待，避免冷启动毫秒级直打风控接口
                 const warmupDelay = Math.floor(Math.random() * 2) + 2;
-                $.log(`⏳ 会话预热完成，等待 ${warmupDelay} 秒后执行签到...`);
+                $.log(`⏳ 会话预热完成，等待 ${warmupDelay} 秒后执行任务...`);
                 await $.wait(warmupDelay * 1000);
 
-                // 3. 每日签到
-                const reward_num = await signin(user);
+                // 3. 每日签到（仅执行今日尚未成功的活动，顺序随机打乱）
+                let reward_num = 0;
+                if (pendingActivities.length > 0) {
+                    reward_num = await signin(user, pendingActivities, accState, dailyState);
+                } else {
+                    $.log(`✅ 每日签到今日已全部完成，跳过请求\n`);
+                }
 
                 if ($.ckStatus) {
                     // 4. 抽奖签到
-                    await lotterySignin(user);
+                    if (!accState.lotterySigned) {
+                        await lotterySignin(user, accState, dailyState);
+                    } else {
+                        $.log(`✅ 抽奖签到今日已完成，跳过请求\n`);
+                    }
 
                     // 5. 抽奖
-                    await lotteryClock(user);
+                    if (!accState.lotteryClicked) {
+                        await lotteryClock(user, accState, dailyState);
+                    } else {
+                        $.log(`✅ 抽奖今日已完成，跳过请求\n`);
+                    }
 
                     // 6. 查询最新珑珠余额
                     const balanceInfo = await getBalance(user);
@@ -142,8 +297,11 @@ async function main() {
                     const level = userInfo?.level ?? '-';
                     const head_portrait = userInfo?.head_portrait || "";
 
+                    const remainSign = activityNos.filter(no => !accState.signedActivities.includes(no)).length;
+                    const statusSuffix = remainSign > 0 ? ` (尚有${remainSign}项待补签)` : '';
+
                     $.avatar = head_portrait;
-                    $.title = `本次运行共获得 ${reward_num || 0} 积分`;
+                    $.title = `本次运行共获得 ${reward_num || 0} 积分${statusSuffix}`;
                     DoubleLog(`当前用户: ${nick_name}\n成长值: ${growth_value}  等级: V${level}  珑珠: ${balance}`);
                 } else {
                     DoubleLog(`⛔️ 「${userName}」凭证失效或请求异常！`);
@@ -152,23 +310,21 @@ async function main() {
                 DoubleLog(`⛔️ 「${userName}」凭证失效或请求异常！`);
             }
 
+            // 保存今日最新进度
+            saveDailyState(dailyState);
+            currentUser = null;
+
             // 7. 发送通知
             await sendMsg($.notifyMsg.join("\n"));
-
-            // 多账号防风控冷却：休眠 4~7 秒
-            if (i < userCookie.length - 1) {
-                const accountDelay = Math.floor(Math.random() * 4) + 4;
-                $.log(`💤 防风控冷却：休眠 ${accountDelay} 秒后切换到下一个账号...\n`);
-                await $.wait(accountDelay * 1000);
-            }
         }
     } catch (e) {
+        currentUser = null;
         throw e;
     }
 }
 
 // 签到
-async function signin(user) {
+async function signin(user, targetActivityNos = activityNos, accState = null, dailyState = null) {
     try {
         const results = [];
         // 严格保持最新抓包的 UA、x-lf-dxrisk-source 与 x-lf-dxrisk-token 同源绑定，避免拆散混搭触发风控
@@ -179,9 +335,12 @@ async function signin(user) {
         const channel = user['x-lf-channel'] || 'C2';
         const gaiaKey = user['x-gaia-api-key'] || 'd1eb973c-64ec-4dbe-b23b-22c8117c4e8e';
 
-        const maxRetries = 2; // 遇到临时限流/繁忙/网络异常时的最大退避重试次数
+        // 收敛重试策略：最多退避重试 1 次，避免被软风控后高频撞墙拉高风险分，长冷却补签交由后续兜底定时完成
+        const maxRetries = 1;
+        const shuffledActivities = shuffleArray(targetActivityNos);
 
-        for (const activityNo of activityNos) {
+        for (let idx = 0; idx < shuffledActivities.length; idx++) {
+            const activityNo = shuffledActivities[idx];
             const headers = {
                 'cookie': user.cookie,
                 'user-agent': ua,
@@ -216,6 +375,8 @@ async function signin(user) {
             let riskCheck = null;
 
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                // 每次发请求前同步最新的会话 Cookie（如预热或前序请求刷新的 acw_tc）
+                headers['cookie'] = user.cookie;
                 res = await fetch(opts);
                 riskCheck = checkRiskOrError(res, "每日签到");
 
@@ -228,7 +389,7 @@ async function signin(user) {
                 const isBusinessFail = res && res.code && res.code !== '0000';
                 const shouldRetry = (riskCheck.isRetryable || (isBusinessFail && !riskCheck.isError)) && attempt < maxRetries;
                 if (shouldRetry) {
-                    const retryDelay = Math.floor(Math.random() * 7) + 6; // 随机退避 6~12 秒
+                    const retryDelay = Math.floor(Math.random() * 4) + 4; // 收敛退避等待 4~7 秒
                     const reason = riskCheck.isError ? riskCheck.msg : `code=${res?.code}, message=${res?.message || '未知异常'}`;
                     $.log(`⚠️ 每日签到[${activityNo.slice(-6)}] 暂未成功(${reason})，${retryDelay} 秒后进行第 ${attempt + 1} 次重试...`);
                     await $.wait(retryDelay * 1000);
@@ -238,24 +399,34 @@ async function signin(user) {
             }
 
             if (riskCheck?.isError) {
-                $.log(`⚠️ 每日签到异常[${activityNo.slice(-6)}]: ${riskCheck.msg}\n`);
+                $.log(`⚠️ 每日签到异常[${activityNo.slice(-6)}]: ${riskCheck.msg}（保留待下次定时补签）\n`);
             } else if (!res || res.code !== '0000') {
                 // 严格校验业务状态码，彻底杜绝将失败误报为“今日已签到”
                 $.log(`❌ 每日签到失败[${activityNo.slice(-6)}]: code=${res?.code || '无'}, message=${res?.message || '未知错误'} | 原始响应: ${JSON.stringify(res)}\n`);
             } else if (res.data?.is_popup == 1) {
                 const reward_num = res.data?.reward_info?.[0]?.reward_num || 0;
                 results.push(reward_num);
+                if (accState && !accState.signedActivities.includes(activityNo)) {
+                    accState.signedActivities.push(activityNo);
+                    if (dailyState) saveDailyState(dailyState);
+                }
                 $.log(`✅ 每日签到[${activityNo.slice(-6)}]: 成功, 获得 ${reward_num} 积分\n`);
             } else if (res.data?.is_popup == 0) {
                 results.push(0);
+                if (accState && !accState.signedActivities.includes(activityNo)) {
+                    accState.signedActivities.push(activityNo);
+                    if (dailyState) saveDailyState(dailyState);
+                }
                 $.log(`✅ 每日签到[${activityNo.slice(-6)}]: 今日已签到\n`);
             } else {
                 $.log(`⚠️ 每日签到[${activityNo.slice(-6)}] 返回未知状态: ${JSON.stringify(res)}\n`);
             }
 
-            const delaySec = Math.floor(Math.random() * 3) + 2;
-            $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
-            await $.wait(delaySec * 1000);
+            if (idx < shuffledActivities.length - 1) {
+                const delaySec = Math.floor(Math.random() * 3) + 2;
+                $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
+                await $.wait(delaySec * 1000);
+            }
         }
         return results.reduce((acc, cur) => acc + cur, 0);
     } catch (e) {
@@ -265,7 +436,7 @@ async function signin(user) {
 }
 
 // 抽奖签到 (APP专属功能)
-async function lotterySignin(user) {
+async function lotterySignin(user, accState = null, dailyState = null) {
     try {
         // 抽奖签到为 App 专属功能，采用 App 专属 UA 与 L0 珑珠渠道
         const ua = (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '')) || DEFAULT_APP_UA;
@@ -274,6 +445,7 @@ async function lotterySignin(user) {
         const gaiaKey = '2f9e3889-91d9-4684-8ff5-24d881438eaf';
         const authToken = user['authtoken'] || user['x-lf-usertoken'] || user.token;
 
+        let allSuccess = true;
         for (const config of lotteryConfigs) {
             const { activity_no: activityNo, component_no: componentNo } = config;
             const headers = {
@@ -314,17 +486,26 @@ async function lotterySignin(user) {
             };
             const res = await fetch(opts);
             const riskCheck = checkRiskOrError(res, "抽奖签到");
-            if (riskCheck.isRisk) {
-                $.log(`⚠️ 抽奖签到风控拦截: ${riskCheck.msg}\n`);
+            const msgStr = String(res?.message || '');
+            if (riskCheck.isError) {
+                allSuccess = false;
+                $.log(`⚠️ 抽奖签到异常: ${riskCheck.msg}\n`);
             } else if (res?.code === '0000') {
                 $.log(`✅ 抽奖签到: 成功, 获得 ${res?.data?.chance ?? 1} 次抽奖机会\n`);
+            } else if (/已签到|已参与|已完成|已领取|重复/.test(msgStr)) {
+                $.log(`✅ 抽奖签到: ${msgStr}\n`);
             } else {
-                $.log(`ℹ️ 抽奖签到: [code=${res?.code || '无'}] ${res?.message || '未获取到有效状态'}\n`);
+                allSuccess = false;
+                $.log(`ℹ️ 抽奖签到: [code=${res?.code || '无'}] ${msgStr || '未获取到有效状态'}\n`);
             }
 
             const delaySec = Math.floor(Math.random() * 3) + 2;
             $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
             await $.wait(delaySec * 1000);
+        }
+        if (allSuccess && accState) {
+            accState.lotterySigned = true;
+            if (dailyState) saveDailyState(dailyState);
         }
     } catch (e) {
         $.log(`⛔️ 抽奖签到失败！${e.message || e}\n`);
@@ -332,7 +513,7 @@ async function lotterySignin(user) {
 }
 
 // 抽奖 (APP专属功能)
-async function lotteryClock(user) {
+async function lotteryClock(user, accState = null, dailyState = null) {
     try {
         const ua = (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '')) || DEFAULT_APP_UA;
         const buCode = 'L00602';
@@ -340,6 +521,7 @@ async function lotteryClock(user) {
         const gaiaKey = '2f9e3889-91d9-4684-8ff5-24d881438eaf';
         const authToken = user['authtoken'] || user['x-lf-usertoken'] || user.token;
 
+        let allSuccess = true;
         for (const config of lotteryConfigs) {
             const { activity_no: activityNo, component_no: componentNo } = config;
             const headers = {
@@ -381,17 +563,26 @@ async function lotteryClock(user) {
             };
             const res = await fetch(opts);
             const riskCheck = checkRiskOrError(res, "抽奖");
-            if (riskCheck.isRisk) {
-                $.log(`⚠️ 抽奖接口风控拦截: ${riskCheck.msg}\n`);
+            const msgStr = String(res?.message || '');
+            if (riskCheck.isError) {
+                allSuccess = false;
+                $.log(`⚠️ 抽奖接口异常: ${riskCheck.msg}\n`);
             } else if (res?.code === '0000') {
                 $.log(`🎉 抽奖成功: 获得 ${res?.data?.prize_name || '奖品'}\n`);
+            } else if (/次数不足|机会不足|已用完|无抽奖|没有抽奖|次数为0|上限/.test(msgStr)) {
+                $.log(`ℹ️ 抽奖: ${msgStr}\n`);
             } else {
-                $.log(`ℹ️ 抽奖: [code=${res?.code || '无'}] ${res?.message || '未中奖或抽奖机会不足'}\n`);
+                allSuccess = false;
+                $.log(`ℹ️ 抽奖: [code=${res?.code || '无'}] ${msgStr || '未中奖或抽奖机会不足'}\n`);
             }
 
             const delaySec = Math.floor(Math.random() * 3) + 2;
             $.log(`⏳ 防风控等待 ${delaySec} 秒...`);
             await $.wait(delaySec * 1000);
+        }
+        if (allSuccess && accState) {
+            accState.lotteryClicked = true;
+            if (dailyState) saveDailyState(dailyState);
         }
     } catch (e) {
         $.log(`⛔️ 抽奖失败！${e.message || e}\n`);
@@ -671,7 +862,17 @@ function debug(g, e = "debug") { "true" === $.is_debug && ($.log(`\n-----------$
 //From xream's ObjectKeys2LowerCase
 function ObjectKeys2LowerCase(obj) { return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v])) };
 
-//From sliverkiss's Request (增强响应状态与风控信息解析)
+//From sliverkiss's Request (增强响应状态、风控信息与 Set-Cookie 透传解析)
+function attachSetCookie(target, headers) {
+    if (!target || typeof target !== 'object' || !headers || typeof headers !== 'object') return target;
+    const lower = ObjectKeys2LowerCase(headers);
+    const sc = lower['set-cookie'];
+    if (sc) {
+        Object.defineProperty(target, '_setCookie', { value: sc, enumerable: false, configurable: true });
+    }
+    return target;
+}
+
 async function Request(t) {
     "string" == typeof t && (t = { url: t });
     try {
@@ -691,22 +892,24 @@ async function Request(t) {
             const requestPromise = got[p](l).then((t => {
                 const { statusCode: r, headers: a, body: o } = t;
                 const parsed = $.toObj(o) || o;
-                return (typeof parsed === 'object' && parsed !== null) ? { http_status_code: r, ...parsed } : parsed;
+                const result = (typeof parsed === 'object' && parsed !== null) ? { http_status_code: r, ...parsed } : parsed;
+                return attachSetCookie(result, a);
             })).catch((t => {
                 const statusCode = t.response?.statusCode;
                 const errBody = t.response?.body ? ($.toObj(t.response.body) || t.response.body) : null;
                 $.log(`❌ 请求发起失败！HTTP: ${statusCode || 'ERR'} 原因为：${t.message}`);
-                if (errBody && typeof errBody === 'object') {
-                    return { http_status_code: statusCode, ...errBody };
-                }
-                return { http_status_code: statusCode, code: `HTTP_${statusCode || 500}`, message: t.message };
+                const result = (errBody && typeof errBody === 'object')
+                    ? { http_status_code: statusCode, ...errBody }
+                    : { http_status_code: statusCode, code: `HTTP_${statusCode || 500}`, message: t.message };
+                return attachSetCookie(result, t.response?.headers);
             }));
             m = requestPromise;
         } else {
             m = $.http[p.toLowerCase()](l).then((t => {
                 const body = "data" == u ? $.toObj(t.body) || t.body : $.toObj(t) || t;
                 const status = t.status || t.statusCode;
-                return (typeof body === 'object' && body !== null) ? { http_status_code: status, ...body } : body;
+                const result = (typeof body === 'object' && body !== null) ? { http_status_code: status, ...body } : body;
+                return attachSetCookie(result, t.headers);
             })).catch((t => {
                 $.log(`❌ 请求发起失败！原因为：${t}`);
                 return { code: 'REQUEST_FAILED', message: String(t) };
