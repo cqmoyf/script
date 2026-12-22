@@ -23,20 +23,37 @@
 
 const $ = new Env("龙湖天街");
 const ckName = "lhtj_data";
-// 定义需要签到的 activity_no 数组
-const activityNos = [
-    '11111111111686241863606037740000',  // 第一个活动编号
-    '11111111111736501868255956070000'   // 第二个活动编号
+// 定义需要签到的活动配置（按小程序端 / App 端严格区分渠道、Bu-Code 与风控源）
+const activityConfigs = [
+    {
+        activity_no: '11111111111686241863606037740000', // 龙湖天街小程序每日签到
+        name: '小程序签到',
+        platform: 'mp',
+        channel: 'C2',
+        buCode: 'C20400',
+        dxRiskSource: '5'
+    },
+    {
+        activity_no: '11111111111736501868255956070000', // 龙湖 App 每日签到
+        name: 'App签到',
+        platform: 'app',
+        channel: 'L0',
+        buCode: 'L00602',
+        dxRiskSource: '2'
+    }
 ];
+const activityNos = activityConfigs.map(c => c.activity_no);
+// 每日签到网关 (lmarketing-task-api) 固定专属 Gaia Key，防止被其他模块抓包 Key 污染
+const SIGNIN_GAIA_KEY = 'c06753f1-3e68-437d-b592-b94656ea5517';
 let lotteryConfigs = [
     { activity_no: 'AP26W103O075UXPC', component_no: 'CD14E44948S9WIO8' }
 ];
 
-// 龙湖 App 专属 User-Agent（抽奖签到与抽奖等 App 专属功能使用，严格匹配 supera 客户端指纹）
+// 龙湖 App 专属 User-Agent（App 签到、抽奖签到与抽奖使用，严格匹配 supera 客户端指纹）
 const DEFAULT_APP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 &MAIAWebKit_iOS_com.longfor.supera_1.31.1_202611201055_Default_3.3.1.0';
 
-// 微信小程序 User-Agent（每日签到等小程序功能使用）
-const DEFAULT_MP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.54(0x1800362f) NetType/WIFI Language/zh_CN miniProgram/wx50282644351869da';
+// 微信小程序 User-Agent（天街小程序每日签到使用）
+const DEFAULT_MP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005131) NetType/WIFI Language/zh_CN miniProgram/wx50282644351869da';
 const DEFAULT_UA = DEFAULT_MP_UA;
 
 // 获取 userCookie
@@ -281,43 +298,61 @@ async function main() {
     }
 }
 
-// 签到
+// 签到（按活动所属端分别匹配 小程序 C2/C20400/source=5 与 App L0/L00602/source=2 请求头）
 async function signin(user, targetActivityNos = activityNos, accState = null, dailyState = null) {
     try {
         const results = [];
-        // 严格保持最新抓包的 UA、x-lf-dxrisk-source 与 x-lf-dxrisk-token 同源绑定，避免拆散混搭触发风控
-        const ua = user['user-agent'] || DEFAULT_UA;
-        const isAppUA = ua.includes('supera');
-        const dxRiskSource = user['x-lf-dxrisk-source'] || (isAppUA ? '2' : '5');
-        const buCode = user['x-lf-bu-code'] || 'C20400';
-        const channel = user['x-lf-channel'] || 'C2';
-        const gaiaKey = user['x-gaia-api-key'] || 'd1eb973c-64ec-4dbe-b23b-22c8117c4e8e';
-
         // 收敛重试策略：最多退避重试 1 次，避免被软风控后高频撞墙拉高风险分，长冷却补签交由后续兜底定时完成
         const maxRetries = 1;
         const shuffledActivities = shuffleArray(targetActivityNos);
 
         for (let idx = 0; idx < shuffledActivities.length; idx++) {
             const activityNo = shuffledActivities[idx];
-            const headers = {
-                'cookie': user.cookie,
-                'user-agent': ua,
-                'token': user.token,
-                'x-lf-dxrisk-token': user['x-lf-dxrisk-token'] || '',
-                'x-gaia-api-key': gaiaKey,
-                'x-lf-bu-code': buCode,
-                'x-lf-channel': channel,
-                'origin': 'https://longzhu.longfor.com',
-                'referer': 'https://longzhu.longfor.com/',
-                'x-lf-dxrisk-source': dxRiskSource,
-                'x-lf-usertoken': user['x-lf-usertoken'] || user.token,
-                'accept': 'application/json, text/plain, */*',
-                'accept-language': 'zh-CN,zh-Hans;q=0.9',
-                'sec-fetch-site': 'same-site',
-                'sec-fetch-mode': 'cors',
-                'sec-fetch-dest': 'empty'
+            const cfg = activityConfigs.find(c => c.activity_no === activityNo) || {
+                activity_no: activityNo,
+                name: '每日签到',
+                platform: 'mp',
+                channel: user['x-lf-channel'] || 'C2',
+                buCode: user['x-lf-bu-code'] || 'C20400',
+                dxRiskSource: user['x-lf-dxrisk-source'] || '5'
             };
-            // 注意：绝不重放历史缓存的一次性 x-lf-dxrisk-captcha-token，避免触发重放风控
+            const isAppAct = cfg.platform === 'app';
+            const label = `${cfg.name}[${activityNo.slice(-6)}]`;
+
+            const ua = isAppAct
+                ? (user['app-user-agent'] || (user['user-agent'] && user['user-agent'].includes('supera') ? user['user-agent'] : '') || DEFAULT_APP_UA)
+                : (user['mp-user-agent'] || (user['user-agent'] && !user['user-agent'].includes('supera') ? user['user-agent'] : '') || DEFAULT_MP_UA);
+            const dxRiskToken = isAppAct
+                ? (user['app-dxrisk-token'] || user['x-lf-dxrisk-token'] || '')
+                : (user['mp-dxrisk-token'] || user['x-lf-dxrisk-token'] || '');
+            const cookie = isAppAct
+                ? (user['app-cookie'] || user.cookie || '')
+                : (user['mp-cookie'] || user.cookie || '');
+            const userToken = user['x-lf-usertoken'] || user.token;
+
+            const headers = {
+                'Host': 'gw2c-hw-open.longfor.com',
+                'Accept': 'application/json, text/plain, */*',
+                'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+                'X-LF-Bu-Code': cfg.buCode,
+                'X-LF-Channel': cfg.channel,
+                'X-LF-DXRisk-Token': dxRiskToken,
+                'X-LF-DXRisk-Captcha-Token': 'undefined', // 对齐官方前端未触发滑块时的真实头格式
+                'X-LF-DXRisk-Source': cfg.dxRiskSource,
+                'X-GAIA-API-KEY': SIGNIN_GAIA_KEY,
+                'X-LF-UserToken': userToken,
+                'token': user.token,
+                'Origin': 'https://longzhu.longfor.com',
+                'Referer': 'https://longzhu.longfor.com/',
+                'User-Agent': ua,
+                'Sec-Fetch-Site': 'same-site',
+                'Sec-Fetch-Mode': 'cors',
+                'Sec-Fetch-Dest': 'empty',
+                'Connection': 'keep-alive'
+            };
+            if (cookie) {
+                headers['Cookie'] = cookie;
+            }
 
             const opts = {
                 url: "https://gw2c-hw-open.longfor.com/lmarketing-task-api-mvc-prod/openapi/task/v1/signature/clock",
@@ -334,7 +369,7 @@ async function signin(user, targetActivityNos = activityNos, accState = null, da
 
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
                 res = await fetch(opts);
-                riskCheck = checkRiskOrError(res, "每日签到");
+                riskCheck = checkRiskOrError(res, cfg.name);
 
                 // 若明确为凭证过期，直接中止当前活动重试
                 if (!$.ckStatus || res?.http_status_code === 401) {
@@ -347,7 +382,7 @@ async function signin(user, targetActivityNos = activityNos, accState = null, da
                 if (shouldRetry) {
                     const retryDelay = Math.floor(Math.random() * 4) + 4; // 收敛退避等待 4~7 秒
                     const reason = riskCheck.isError ? riskCheck.msg : `code=${res?.code}, message=${res?.message || '未知异常'}`;
-                    $.log(`⚠️ 每日签到[${activityNo.slice(-6)}] 暂未成功(${reason})，${retryDelay} 秒后进行第 ${attempt + 1} 次重试...`);
+                    $.log(`⚠️ ${label} 暂未成功(${reason})，${retryDelay} 秒后进行第 ${attempt + 1} 次重试...`);
                     await $.wait(retryDelay * 1000);
                     continue;
                 }
@@ -355,10 +390,10 @@ async function signin(user, targetActivityNos = activityNos, accState = null, da
             }
 
             if (riskCheck?.isError) {
-                $.log(`⚠️ 每日签到异常[${activityNo.slice(-6)}]: ${riskCheck.msg}（保留待下次定时补签）\n`);
+                $.log(`⚠️ ${label} 异常: ${riskCheck.msg}（保留待下次定时补签）\n`);
             } else if (!res || res.code !== '0000') {
                 // 严格校验业务状态码，彻底杜绝将失败误报为“今日已签到”
-                $.log(`❌ 每日签到失败[${activityNo.slice(-6)}]: code=${res?.code || '无'}, message=${res?.message || '未知错误'} | 原始响应: ${JSON.stringify(res)}\n`);
+                $.log(`❌ ${label} 失败: code=${res?.code || '无'}, message=${res?.message || '未知错误'} | 原始响应: ${JSON.stringify(res)}\n`);
             } else if (res.data?.is_popup == 1) {
                 const reward_num = res.data?.reward_info?.[0]?.reward_num || 0;
                 results.push(reward_num);
@@ -366,16 +401,16 @@ async function signin(user, targetActivityNos = activityNos, accState = null, da
                     accState.signedActivities.push(activityNo);
                     if (dailyState) saveDailyState(dailyState);
                 }
-                $.log(`✅ 每日签到[${activityNo.slice(-6)}]: 成功, 获得 ${reward_num} 积分\n`);
+                $.log(`✅ ${label}: 成功, 获得 ${reward_num} 积分\n`);
             } else if (res.data?.is_popup == 0) {
                 results.push(0);
                 if (accState && !accState.signedActivities.includes(activityNo)) {
                     accState.signedActivities.push(activityNo);
                     if (dailyState) saveDailyState(dailyState);
                 }
-                $.log(`✅ 每日签到[${activityNo.slice(-6)}]: 今日已签到\n`);
+                $.log(`✅ ${label}: 今日已签到\n`);
             } else {
-                $.log(`⚠️ 每日签到[${activityNo.slice(-6)}] 返回未知状态: ${JSON.stringify(res)}\n`);
+                $.log(`⚠️ ${label} 返回未知状态: ${JSON.stringify(res)}\n`);
             }
 
             if (idx < shuffledActivities.length - 1) {
@@ -422,11 +457,13 @@ async function lotterySignin(user, accState = null, dailyState = null) {
                 'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
                 'Connection': 'keep-alive'
             };
-            if (user.cookie) {
-                headers['Cookie'] = user.cookie;
+            const appCookie = user['app-cookie'] || user.cookie;
+            const appDxRiskToken = user['app-dxrisk-token'] || user['x-lf-dxrisk-token'];
+            if (appCookie) {
+                headers['Cookie'] = appCookie;
             }
-            if (user['x-lf-dxrisk-token']) {
-                headers['X-LF-DXRisk-Token'] = user['x-lf-dxrisk-token'];
+            if (appDxRiskToken) {
+                headers['X-LF-DXRisk-Token'] = appDxRiskToken;
             }
             // 注意：不携带历史缓存的一次性 X-LF-DXRisk-Captcha-Token，避免重放拦截
 
@@ -498,11 +535,13 @@ async function lotteryClock(user, accState = null, dailyState = null) {
                 'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
                 'Connection': 'keep-alive'
             };
-            if (user.cookie) {
-                headers['Cookie'] = user.cookie;
+            const appCookie = user['app-cookie'] || user.cookie;
+            const appDxRiskToken = user['app-dxrisk-token'] || user['x-lf-dxrisk-token'];
+            if (appCookie) {
+                headers['Cookie'] = appCookie;
             }
-            if (user['x-lf-dxrisk-token']) {
-                headers['X-LF-DXRisk-Token'] = user['x-lf-dxrisk-token'];
+            if (appDxRiskToken) {
+                headers['X-LF-DXRisk-Token'] = appDxRiskToken;
             }
             // 注意：不携带历史缓存的一次性 X-LF-DXRisk-Captcha-Token，避免重放拦截
 
@@ -736,7 +775,7 @@ async function getLotteryConfigs(user) {
     }
 }
 
-// 获取Cookie与抓包更新
+// 获取Cookie与抓包更新（App 端与小程序端独立隔离存储，互不覆盖）
 async function getCookie() {
     try {
         if ($request && $request.method === 'OPTIONS') return;
@@ -745,29 +784,42 @@ async function getCookie() {
         const authToken = header.token || header.authtoken || header['x-lf-usertoken'];
         if (!header.cookie && !authToken) throw new Error("获取Cookie错误，缺少有效凭据");
 
-        const isApp = Boolean(header['user-agent'] && header['user-agent'].includes('supera'));
+        const isApp = Boolean(
+            (header['user-agent'] && header['user-agent'].includes('supera')) ||
+            header['x-lf-dxrisk-source'] === '2' ||
+            (header['channel'] || header['x-lf-channel']) === 'L0'
+        );
 
         const newData = {
             "userName": authToken || "龙湖用户",
             'token': authToken || '',
             'authtoken': authToken || '',
             'x-lf-usertoken': authToken || '',
-            'x-lf-dxrisk-token': header['x-lf-dxrisk-token'] || '',
             "x-lf-channel": header['channel'] || header['x-lf-channel'] || (isApp ? 'L0' : 'C2'),
-            "cookie": header.cookie || '',
             "x-lf-bu-code": header['bucode'] || header['x-lf-bu-code'] || (isApp ? 'L00602' : 'C20400'),
-            "x-gaia-api-key": header['x-gaia-api-key'] || '',
             'x-lf-dxrisk-source': header['x-lf-dxrisk-source'] || (isApp ? '2' : '5'),
             'user-agent': header['user-agent'] || (isApp ? DEFAULT_APP_UA : DEFAULT_MP_UA)
         };
+        if (header.cookie) newData['cookie'] = header.cookie;
+        if (header['x-lf-dxrisk-token']) newData['x-lf-dxrisk-token'] = header['x-lf-dxrisk-token'];
+        if (header['x-gaia-api-key']) newData['x-gaia-api-key'] = header['x-gaia-api-key'];
+
+        // 按端独立存储 UA、风控 Token 与 Cookie，防止小程序与 App 抓包互相覆盖
         if (isApp) {
-            newData['app-user-agent'] = header['user-agent'];
-        } else if (header['user-agent']) {
-            newData['mp-user-agent'] = header['user-agent'];
+            if (header['user-agent']) newData['app-user-agent'] = header['user-agent'];
+            if (header['x-lf-dxrisk-token']) newData['app-dxrisk-token'] = header['x-lf-dxrisk-token'];
+            if (header.cookie) newData['app-cookie'] = header.cookie;
+        } else {
+            if (header['user-agent']) newData['mp-user-agent'] = header['user-agent'];
+            if (header['x-lf-dxrisk-token']) newData['mp-dxrisk-token'] = header['x-lf-dxrisk-token'];
+            if (header.cookie) newData['mp-cookie'] = header.cookie;
         }
         // 明确不持久化一次性验证码票据 x-lf-dxrisk-captcha-token
 
-        const index = userCookie.findIndex(e => (newData.token && e.token === newData.token) || (newData.cookie && e.cookie === newData.cookie));
+        const index = userCookie.findIndex(e =>
+            (newData.token && (e.token === newData.token || e.authtoken === newData.token)) ||
+            (newData.cookie && e.cookie === newData.cookie)
+        );
         if (index !== -1) {
             const merged = { ...userCookie[index], ...newData };
             delete merged['x-lf-dxrisk-captcha-token']; // 顺手清理老数据中残留的过期验证码票据
