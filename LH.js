@@ -51,7 +51,6 @@ $.doFlag = { "true": "✅", "false": "⛔️" };
 const baseUrl = "";
 const _headers = {};
 const dailyStateKey = "lhtj_daily_state";
-let currentUser = null;
 
 // 获取本地当日日期 YYYY-MM-DD
 function getTodayDate() {
@@ -110,43 +109,6 @@ function shuffleArray(arr) {
     return list;
 }
 
-// 会话级动态合并 Set-Cookie（自动刷新阿里云 WAF acw_tc 等临时会话 Cookie）
-function mergeCookie(oldCookie, setCookieHeader) {
-    if (!setCookieHeader) return oldCookie || '';
-    const cookieMap = new Map();
-    if (oldCookie && typeof oldCookie === 'string') {
-        for (const pair of oldCookie.split(';')) {
-            const idx = pair.indexOf('=');
-            if (idx > 0) {
-                const k = pair.slice(0, idx).trim();
-                const v = pair.slice(idx + 1).trim();
-                if (k) cookieMap.set(k, v);
-            }
-        }
-    }
-    const rawList = Array.isArray(setCookieHeader)
-        ? setCookieHeader
-        : String(setCookieHeader).split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
-    const attrBlacklist = new Set(['path', 'domain', 'expires', 'max-age', 'httponly', 'secure', 'samesite', 'priority', 'partitioned']);
-    let updated = false;
-    for (const item of rawList) {
-        const firstPart = String(item).split(';')[0].trim();
-        const idx = firstPart.indexOf('=');
-        if (idx > 0) {
-            const k = firstPart.slice(0, idx).trim();
-            const v = firstPart.slice(idx + 1).trim();
-            if (k && !attrBlacklist.has(k.toLowerCase())) {
-                if (cookieMap.get(k) !== v) {
-                    cookieMap.set(k, v);
-                    updated = true;
-                }
-            }
-        }
-    }
-    if (!updated) return oldCookie || '';
-    return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
-}
-
 // 检查响应中的风控或异常状态
 function checkRiskOrError(res, actionName = "") {
     if (!res) {
@@ -185,14 +147,6 @@ const fetch = async (o) => {
         if (typeof o === 'string') o = { url: o };
         if (o?.url?.startsWith("/") || o?.url?.startsWith(":")) o.url = baseUrl + o.url;
         const res = await Request({ ...o, headers: o.headers || _headers, url: o.url });
-        // 会话级动态透传 Set-Cookie（刷新最新 acw_tc 等 WAF Cookie 给后续接口）
-        if (currentUser && res && res._setCookie) {
-            const merged = mergeCookie(currentUser.cookie, res._setCookie);
-            if (merged && merged !== currentUser.cookie) {
-                currentUser.cookie = merged;
-                debug(merged, 'cookie-updated');
-            }
-        }
         debug(res, o?.url?.replace(/\/+$/, '').substring(o?.url?.lastIndexOf('/') + 1));
         if (res?.message && /登录已过期|用户未登录/.test(res.message)) {
             throw new Error(`用户登录凭证已过期`);
@@ -250,7 +204,6 @@ async function main() {
             }
             executedCount++;
 
-            currentUser = user;
             $.log(`🚀 【${userName}】开始执行任务 (待签活动: ${pendingActivities.length}/${activityNos.length}, 抽奖签到: ${accState.lotterySigned ? '已完成' : '待执行'}, 抽奖: ${accState.lotteryClicked ? '已完成' : '待执行'})`);
             $.notifyMsg = [];
             $.ckStatus = true;
@@ -261,7 +214,7 @@ async function main() {
             const userInfo = await getUserInfo(user);
 
             if ($.ckStatus) {
-                // 2. 预热会话：动态获取页面与抽奖配置（同时刷新 gw2c-hw-open 域名最新 WAF acw_tc）
+                // 2. 预热会话：动态获取页面与抽奖配置
                 const newLotteryConfigs = await getLotteryConfigs(user);
                 if (newLotteryConfigs && newLotteryConfigs.length > 0) {
                     lotteryConfigs = newLotteryConfigs;
@@ -319,13 +272,11 @@ async function main() {
 
             // 保存今日最新进度
             saveDailyState(dailyState);
-            currentUser = null;
 
             // 7. 发送通知
             await sendMsg($.notifyMsg.join("\n"));
         }
     } catch (e) {
-        currentUser = null;
         throw e;
     }
 }
@@ -382,8 +333,6 @@ async function signin(user, targetActivityNos = activityNos, accState = null, da
             let riskCheck = null;
 
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
-                // 每次发请求前同步最新的会话 Cookie（如预热或前序请求刷新的 acw_tc）
-                headers['cookie'] = user.cookie;
                 res = await fetch(opts);
                 riskCheck = checkRiskOrError(res, "每日签到");
 
@@ -869,17 +818,7 @@ function debug(g, e = "debug") { "true" === $.is_debug && ($.log(`\n-----------$
 //From xream's ObjectKeys2LowerCase
 function ObjectKeys2LowerCase(obj) { return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v])) };
 
-//From sliverkiss's Request (增强响应状态、风控信息与 Set-Cookie 透传解析)
-function attachSetCookie(target, headers) {
-    if (!target || typeof target !== 'object' || !headers || typeof headers !== 'object') return target;
-    const lower = ObjectKeys2LowerCase(headers);
-    const sc = lower['set-cookie'];
-    if (sc) {
-        Object.defineProperty(target, '_setCookie', { value: sc, enumerable: false, configurable: true });
-    }
-    return target;
-}
-
+//From sliverkiss's Request (增强响应状态与风控信息解析)
 async function Request(t) {
     "string" == typeof t && (t = { url: t });
     try {
@@ -899,24 +838,22 @@ async function Request(t) {
             const requestPromise = got[p](l).then((t => {
                 const { statusCode: r, headers: a, body: o } = t;
                 const parsed = $.toObj(o) || o;
-                const result = (typeof parsed === 'object' && parsed !== null) ? { http_status_code: r, ...parsed } : parsed;
-                return attachSetCookie(result, a);
+                return (typeof parsed === 'object' && parsed !== null) ? { http_status_code: r, ...parsed } : parsed;
             })).catch((t => {
                 const statusCode = t.response?.statusCode;
                 const errBody = t.response?.body ? ($.toObj(t.response.body) || t.response.body) : null;
                 $.log(`❌ 请求发起失败！HTTP: ${statusCode || 'ERR'} 原因为：${t.message}`);
-                const result = (errBody && typeof errBody === 'object')
-                    ? { http_status_code: statusCode, ...errBody }
-                    : { http_status_code: statusCode, code: `HTTP_${statusCode || 500}`, message: t.message };
-                return attachSetCookie(result, t.response?.headers);
+                if (errBody && typeof errBody === 'object') {
+                    return { http_status_code: statusCode, ...errBody };
+                }
+                return { http_status_code: statusCode, code: `HTTP_${statusCode || 500}`, message: t.message };
             }));
             m = requestPromise;
         } else {
             m = $.http[p.toLowerCase()](l).then((t => {
                 const body = "data" == u ? $.toObj(t.body) || t.body : $.toObj(t) || t;
                 const status = t.status || t.statusCode;
-                const result = (typeof body === 'object' && body !== null) ? { http_status_code: status, ...body } : body;
-                return attachSetCookie(result, t.headers);
+                return (typeof body === 'object' && body !== null) ? { http_status_code: status, ...body } : body;
             })).catch((t => {
                 $.log(`❌ 请求发起失败！原因为：${t}`);
                 return { code: 'REQUEST_FAILED', message: String(t) };
