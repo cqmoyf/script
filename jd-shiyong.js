@@ -21,8 +21,8 @@
 Quantumult X 配置片段（合并进你的配置）：
 [task_local]
 # 错峰定时（脚本内置今日达上限/额度耗尽/风控冷却前置 0 请求跳过，避免高频打点）
-17 9,12,15,18,21 * * 1,3,5 jd-shiyong.js, tag=京东试用, enabled=true
-38 8,11,14,17,20 * * 2,4,6,0 jd-shiyong.js, tag=京东试用, enabled=true
+17 9,12,15,18,21 * * 1,3,5 https://raw.githubusercontent.com/cqmoyf/script/main/jd-shiyong.js, tag=京东试用, enabled=true
+38 8,11,14,17,20 * * 2,4,6,0 https://raw.githubusercontent.com/cqmoyf/script/main/jd-shiyong.js, tag=京东试用, enabled=true
 
 [filter_local]
 # 确保京东域名走国内直连，避免代理/海外 IP 触发风控或黑号
@@ -30,8 +30,8 @@ HOST-SUFFIX, jd.com, DIRECT
 
 [rewrite_local]
 # 仅精准匹配试用相关接口与活动页，避免拦截全站接口造成性能损耗与 Cookie 膨胀
-^https?://api\.m\.jd\.com/client\.action\?.*functionId=try_ url script-request-header jd-shiyong.js
-^https?://prodev\.m\.jd\.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm url script-request-header jd-shiyong.js
+^https?://api\.m\.jd\.com/client\.action\?.*functionId=try_ url script-request-header https://raw.githubusercontent.com/cqmoyf/script/main/jd-shiyong.js
+^https?://prodev\.m\.jd\.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm url script-request-header https://raw.githubusercontent.com/cqmoyf/script/main/jd-shiyong.js
 
 [mitm]
 hostname = api.m.jd.com, prodev.m.jd.com
