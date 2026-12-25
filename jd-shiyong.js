@@ -65,7 +65,7 @@ const DEFAULT_CONFIG = {
   // 品类优先级（分类见 CATEGORY_RULES）
   priority: ['酒', '茶', '香水', '数码', '电器'],
   // 中签率下限（名额/(名额+已申请)），0 表示不限制
-  minWinRate: 0.002,
+  minWinRate: 0,
   // 申请人数/名额 上限，0 表示不限制
   maxApplicantsPerQuota: 0,
   // 是否真的提交申请；false 只读巡检推送
