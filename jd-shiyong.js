@@ -90,6 +90,8 @@ const DEFAULT_CONFIG = {
   acceptPlus: true,
   // 接受需关注店铺（若 detail 的 taskInfo.eligible 为 true 才行）
   acceptFollow: true,
+  // 接受需注册店铺会员的试用（false 时：已入会店铺仍放行，未入会则前置跳过）
+  acceptMember: false,
   // 接受红档条件（需助力/享值/种草等，默认不接受）
   acceptAllRequirements: false,
   // 可选：手动填 Cookie（一般用 rewrite 自动抓）
@@ -98,7 +100,7 @@ const DEFAULT_CONFIG = {
 
 // 抓包保存时优先保留的核心 Cookie 字段（防止长期合并杂项导致 Cookie 膨胀超限）
 const CORE_COOKIE_KEYS = new Set([
-  'pt_key', 'pt_pin', 'thor', 'pin', 'wskey', 'whwswswws', 'unionwsws',
+  'pt_key', 'pt_pin', 'thor', 'pin', 'wskey', 'whwswswws', 'unionwsws', 'sdtoken',
   'shshshfpa', 'shshshfpb', 'shshshfpx', 'pwdt_id', 'sid', 'jcap_dvzw_cn',
   '3AB9D23F7A4B3C9B', '3AB9D23F7A4B3CSS', 'mba_muid', 'mba_sid', 'unpl'
 ]);
@@ -417,11 +419,20 @@ function buildCandidates(feedList, cfg, nowMs) {
     var prIdx = cfg.priority.indexOf(cat);
     if (prIdx < 0) prIdx = cfg.priority.length;
     var req = toNumber(raw.trialRequirement, 0);
+    // 识别列表标签中是否已加入该店铺会员（已入会可正常申请，未入会且不接受需会员时直接前置过滤）
+    var isJoinedMember = Array.isArray(raw.shopTagVOList) && raw.shopTagVOList.some(function (t) {
+      return t && (t.tabKey === 'Joined_member' || /已入会/.test(String(t.labelText || '')));
+    });
+    if (req === 11 && !isJoinedMember && !cfg.acceptMember && !cfg.acceptAllRequirements) {
+      $.log('ℹ️ [前置过滤-需店铺会员] ' + shortTitle(title) + ' ¥' + price);
+      continue;
+    }
     var amber = (req === 2 || req === 7);
     var c = {
       aid: aid, sku: String(raw.sku || ''), title: title, price: price,
       supply: supply, applicants: applicants, rate: rate, trialPrice: tp,
-      cat: cat, prIdx: prIdx, req: req, amber: amber, keywordHits: hits,
+      cat: cat, prIdx: prIdx, req: req, isJoinedMember: isJoinedMember,
+      amber: amber, keywordHits: hits,
       endTime: String(raw.endTime || ''), shopName: String(raw.shopName || ''),
       score: 0
     };
@@ -449,6 +460,7 @@ function checkDetail(c, d, cfg) {
   if (freight > 0 && !cfg.acceptFreight) return '需运费' + freight + '元';
   var req = toNumber(d.trialRequirement, c.req);
   if ((req === 6 || req === 9 || req === 12) && !cfg.acceptAllRequirements) return '需' + (REQ_NAMES[req] || ('条件' + req));
+  if (req === 11 && !c.isJoinedMember && !cfg.acceptMember && !cfg.acceptAllRequirements) return '需店铺会员';
   if (req === 7 && !cfg.acceptPlus) return 'PLUS专享';
   if (req === 2 && !cfg.acceptFollow) return '需关注店铺';
   if (d.taskInfo && d.taskInfo.eligible === false) {
@@ -725,6 +737,10 @@ async function run() {
       state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: Date.now(), price: c.price, result: 'already' };
       skipped.push(shortTitle(c.title) + '：已申请过');
       saveState(state);
+    } else if ((aj && String(aj.code) === '-120') || /不是会员|只限会员|注册会员/.test(msg)) {
+      state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: Date.now(), price: c.price, result: 'need_member' };
+      skipped.push(shortTitle(c.title) + '：需店铺会员（已记入跳过台账）');
+      saveState(state);
     } else {
       $.log('⚠️ [jd-shiyong] apply failed: ' + text.slice(0, 200));
       if (/次数|额度|上限/.test(msg)) {
@@ -772,7 +788,12 @@ async function run() {
       lines.push('没有符合全部条件的商品。');
     }
   }
-  if (skipped.length) lines.push('跳过 ' + skipped.length + ' 个（' + skipped[0] + (skipped.length > 1 ? ' 等' : '') + '）');
+  if (skipped.length) {
+    lines.push('跳过 ' + skipped.length + ' 个（' + skipped[0] + (skipped.length > 1 ? ' 等' : '') + '）');
+    $.log('📋 跳过明细 (' + skipped.length + ' 项):\n' + skipped.map(function (item, idx) {
+      return '  ' + (idx + 1) + '. ' + item;
+    }).join('\n'));
+  }
   if (stopped) lines.push('停止原因：' + stopped);
 
   // 仅在有实质结果（申请成功、只读巡检、风控/登录异常或开启空通知）时推送，避免频繁打扰
