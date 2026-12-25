@@ -1,0 +1,896 @@
+/**************************************
+脚本名称：京东试用（单文件版，参照 LH.js 的 Env 与防风控结构整合）
+脚本作者：@cqmoyf
+版本：v2.1.0（修复 apiPost Cookie 冲突、Rewrite 放行，强化前置智能跳过与风控熔断）
+
+⚠️免责声明
+------------------------------------------
+1、此脚本仅用于学习研究，不保证其合法性、准确性、有效性，请根据情况自行判断，本人对此不承担任何保证责任。
+2、请勿将此脚本用于任何商业或非法目的，若违反规定请自行对此负责。
+3、此脚本不代登录、不绕过验证码与风控；遇腾讯/京东验证、频繁、登录失效即停止、冷却并通知。
+4、中选后按原技能规则：需 0.01 元领取，可能 6 元运费，并需 30 天内提交试用报告。
+5、所有直接或间接使用、查看此脚本的人均应该仔细阅读本声明。
+
+配置方式：
+  1) 修改下方 DEFAULT_CONFIG 后保存（推荐）；
+  2) 或用 JSON 写入 Quantumult X 的 $prefs['jd_shiyong_config'] 覆盖同名字段；
+  3) Cookie：把本文件同时配置为 QX rewrite 的 script-request-header 与 task_local，
+     在京东 App 打开试用页刷新即可自动抓取合并到 $prefs['jd_shiyong_cookie']；
+     也可手动 $prefs.setValueForKey('你的Cookie', 'jd_shiyong_cookie')。
+
+Quantumult X 配置片段（合并进你的配置）：
+[task_local]
+# 错峰定时（脚本内置今日达上限/额度耗尽/风控冷却前置 0 请求跳过，避免高频打点）
+17 9,12,15,18,21 * * 1,3,5 jd-shiyong.js, tag=京东试用, enabled=true
+38 8,11,14,17,20 * * 2,4,6,0 jd-shiyong.js, tag=京东试用, enabled=true
+
+[filter_local]
+# 确保京东域名走国内直连，避免代理/海外 IP 触发风控或黑号
+HOST-SUFFIX, jd.com, DIRECT
+
+[rewrite_local]
+# 仅精准匹配试用相关接口与活动页，避免拦截全站接口造成性能损耗与 Cookie 膨胀
+^https?://api\.m\.jd\.com/client\.action\?.*functionId=try_ url script-request-header jd-shiyong.js
+^https?://prodev\.m\.jd\.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm url script-request-header jd-shiyong.js
+
+[mitm]
+hostname = api.m.jd.com, prodev.m.jd.com
+******************************************/
+
+const $ = new Env("京东试用");
+const ckName = "jd_shiyong_cookie";
+const UA_KEY = "jd_shiyong_ua";
+const CONFIG_KEY = "jd_shiyong_config";
+const STATE_KEY = "jd_shiyong_state";
+// notify（Node 环境容错加载 sendNotify，QX 为 null）
+const notify = $.isNode() ? (() => { try { return require('./sendNotify'); } catch (e) { return null; } })() : null;
+$.notifyMsg = [];
+$.is_debug = ($.isNode() ? process.env.IS_DEBUG : $.getdata('is_debug')) || 'false';
+$.doFlag = { "true": "✅", "false": "⛔️" };
+$.ckStatus = true;
+$.title = "";
+$.avatar = "";
+
+const VERSION = '2.1.0';
+const TRIAL_PAGE_URL = 'https://prodev.m.jd.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm/index.html?activityId=503763043';
+const DEFAULT_UA = 'jdapp;iPhone;13.6.1;;;M/5.0;appBuild/169610;jdSupportDarkMode/0;ef/1;Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1;';
+const DEFAULT_CONFIG = {
+  // 任意一个命中标题即通过（不区分大小写）。关键词为空时脚本不发任何申请。
+  keywords: ['酒', '茶', '香水', '手机', '耳机', '充电', '平板', '键盘', '鼠标', '咖啡机', '剃须刀', '插排'],
+  // 命中任一即剔除
+  excludes: ['酒柜', '酒杯', '酒具', '醒酒器', '酒糟'],
+  // 价格带（京东价 jdPrice，元）；0 表示不限制
+  minPrice: 100,
+  maxPrice: 0,
+  // 品类优先级（分类见 CATEGORY_RULES）
+  priority: ['酒', '茶', '香水', '数码', '电器'],
+  // 中签率下限（名额/(名额+已申请)），0 表示不限制
+  minWinRate: 0.002,
+  // 申请人数/名额 上限，0 表示不限制
+  maxApplicantsPerQuota: 0,
+  // 是否真的提交申请；false 只读巡检推送
+  autoApply: true,
+  // 每轮最多申请笔数（1~5）；默认 1，避免 QX 单次执行超时
+  maxPerRun: 1,
+  // 每轮最多查多少次 try_detail
+  maxDetailChecks: 6,
+  // 两次申请之间的最短间隔（秒）
+  minIntervalSec: 35,
+  // 触发风控/频繁/验证后的熔断冷却时长（分钟）
+  riskCooldownMin: 120,
+  // 圈X 环境下是否在请求层强制指定 policy: 'DIRECT'（防止全局代理误伤）
+  forceDirect: true,
+  // 无符合条件商品时是否推送通知（默认 false，避免频繁弹窗轰炸）
+  notifyOnEmpty: false,
+  // 接受需付 1 分钱以外的商品（默认不接受）
+  acceptPaid: false,
+  // 接受需付运费的试用（技能记录：部分中选领取需 6 元运费）
+  acceptFreight: true,
+  // 接受 PLUS 专享（用户是 PLUS）
+  acceptPlus: true,
+  // 接受需关注店铺（若 detail 的 taskInfo.eligible 为 true 才行）
+  acceptFollow: true,
+  // 接受红档条件（需助力/享值/种草等，默认不接受）
+  acceptAllRequirements: false,
+  // 可选：手动填 Cookie（一般用 rewrite 自动抓）
+  cookie: ''
+};
+
+// 抓包保存时优先保留的核心 Cookie 字段（防止长期合并杂项导致 Cookie 膨胀超限）
+const CORE_COOKIE_KEYS = new Set([
+  'pt_key', 'pt_pin', 'thor', 'pin', 'wskey', 'whwswswws', 'unionwsws',
+  'shshshfpa', 'shshshfpb', 'shshshfpx', 'pwdt_id', 'sid', 'jcap_dvzw_cn',
+  '3AB9D23F7A4B3C9B', '3AB9D23F7A4B3CSS', 'mba_muid', 'mba_sid', 'unpl'
+]);
+
+const CATEGORY_RULES = {
+  '酒': ['酒', '白酒', '黄酒', '红酒', '葡萄酒', '威士忌', '啤酒', '果酒', '酱香', '浓香', '清香', '干邑', '白兰地', '伏特加', '朗姆', '清酒', '梅酒', '起泡', '香槟'],
+  '茶': ['茶', '龙井', '普洱', '铁观音', '红茶', '绿茶', '乌龙', '白茶', '花茶', '大红袍', '毛尖', '碧螺春', '单丛', '岩茶'],
+  '香水': ['香水', '香氛', '淡香', '浓香精', 'EDP', 'EDT', '古龙水', '香膏', '试用香'],
+  '数码': ['手机', '耳机', '耳麦', '充电', '数据线', '键盘', '鼠标', '音箱', '摄像头', '显示器', '平板', '路由器', '硬盘', 'U盘', '相机', '手表', '手环', '游戏机', '投影', '麦克风', '充电宝', '移动电源'],
+  '电器': ['电水壶', '剃须刀', '牙刷', '吹风', '风扇', '加湿', '净化', '扫地', '吸尘', '咖啡机', '破壁', '空气炸', '电饭', '电磁炉', '微波', '烤箱', '挂烫', '洗衣机', '冰箱', '空调', '电视', '灯具', '插排', '电熨斗', '暖风机']
+};
+const CATEGORY_VETO = {
+  '茶': ['口红', '唇釉', '唇膏', '唇泥', '眼影', '腮红', '粉底', '香水', '洗发', '沐浴'],
+  '酒': ['酒柜', '酒具', '酒杯', '醒酒器', '酒糟'],
+  '香水': ['香水瓶', '香水礼盒空']
+};
+const REQ_NAMES = {1: '无门槛', 2: '需关注店铺', 6: '需助力', 7: 'PLUS专享', 9: '需享值', 11: '需会员', 12: '需种草'};
+
+function toNumber(v, def) {
+  var n = Number(v);
+  return (v === null || v === undefined || v === '' || !isFinite(n)) ? def : n;
+}
+
+function toList(v) {
+  if (Array.isArray(v)) {
+    return v.filter(function (x) { return x !== null && x !== undefined && String(x).trim() !== ''; })
+      .map(function (x) { return String(x).trim(); });
+  }
+  if (typeof v === 'string') {
+    return v.split(/[,，;；\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+  return [];
+}
+
+function randInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function loadConfig() {
+  var cfg = {};
+  var keys = Object.keys(DEFAULT_CONFIG);
+  for (var i = 0; i < keys.length; i++) cfg[keys[i]] = DEFAULT_CONFIG[keys[i]];
+  var raw = null;
+  try { raw = $.getdata(CONFIG_KEY); } catch (e) { raw = null; }
+  if (raw) {
+    try {
+      var user = JSON.parse(raw);
+      for (var k in user) {
+        if (Object.prototype.hasOwnProperty.call(user, k)) cfg[k] = user[k];
+      }
+    } catch (e) {
+      $.log('[jd-shiyong] jd_shiyong_config 解析失败，用脚本内默认配置: ' + e);
+    }
+  }
+  cfg.keywords = toList(cfg.keywords);
+  cfg.excludes = toList(cfg.excludes);
+  cfg.priority = toList(cfg.priority);
+  cfg.minPrice = toNumber(cfg.minPrice, 0);
+  cfg.maxPrice = toNumber(cfg.maxPrice, 0);
+  cfg.minWinRate = toNumber(cfg.minWinRate, 0);
+  cfg.maxApplicantsPerQuota = toNumber(cfg.maxApplicantsPerQuota, 0);
+  cfg.maxPerRun = Math.max(1, Math.min(5, Math.round(toNumber(cfg.maxPerRun, 1))));
+  cfg.maxDetailChecks = Math.max(1, Math.round(toNumber(cfg.maxDetailChecks, 6)));
+  cfg.minIntervalSec = Math.max(0, toNumber(cfg.minIntervalSec, 35));
+  cfg.riskCooldownMin = Math.max(10, toNumber(cfg.riskCooldownMin, 120));
+  cfg.forceDirect = cfg.forceDirect !== false;
+  cfg.notifyOnEmpty = Boolean(cfg.notifyOnEmpty);
+  cfg.cookie = String(cfg.cookie || '').replace(/^cookie:\s*/i, '');
+  return cfg;
+}
+
+function loadStoredCookie(cfg) {
+  var c = null;
+  try { c = $.getdata(ckName); } catch (e) { c = null; }
+  if (!c) {
+    try { c = (cfg ? cfg.cookie : loadConfig().cookie); } catch (e2) { c = ''; }
+  }
+  return String(c || '').replace(/^cookie:\s*/i, '').trim();
+}
+
+function loadStoredUA() {
+  var ua = null;
+  try { ua = $.getdata(UA_KEY); } catch (e) { ua = null; }
+  return String(ua || '').trim() || DEFAULT_UA;
+}
+
+function pushNotify(title, subtitle, message) {
+  $.title = String(subtitle || title || '');
+  var m = String(message || '');
+  if (m) { $.log(m); $.notifyMsg.push(m); }
+}
+
+// 统一网络请求封装（基于 Env.js $.http，兼容 QX / Surge / Loon / Stash / Node）
+function fetchText(url, opts) {
+  opts = opts || {};
+  var method = String(opts.method || 'GET').toUpperCase();
+  var timeout = opts.timeout || 15000;
+  var req = {
+    url: url,
+    headers: opts.headers || {},
+    timeout: $.isSurge() ? timeout / 1000 : timeout
+  };
+  if (opts.body !== undefined && opts.body !== null) req.body = opts.body;
+  // Quantumult X 支持在请求级通过 opts.policy 指定网络策略（而非 [task_local] 配置行）
+  if ($.isQuanX() && opts.forceDirect) {
+    req.opts = Object.assign({}, req.opts || {}, { policy: 'DIRECT' });
+  }
+
+  var p = (method === 'POST') ? $.http.post(req) : $.http.get(req);
+  var race = Promise.race([
+    new Promise(function (_, reject) {
+      setTimeout(function () { reject(new Error('当前请求已超时')); }, timeout);
+    }),
+    p.then(function (resp) {
+      var sc = Number(resp && (resp.statusCode || resp.status) || 0);
+      var body = (resp && resp.body !== undefined && resp.body !== null) ? String(resp.body) : '';
+      if (sc === 401) {
+        var e401 = new Error('HTTP 401 登录失效');
+        e401.httpStatus = 401;
+        e401.body = body;
+        throw e401;
+      }
+      if (sc === 403 || sc === 429) {
+        var eRisk = new Error('HTTP ' + sc + ' 触发风控/限流拦截');
+        eRisk.httpStatus = sc;
+        eRisk.isRisk = true;
+        eRisk.body = body;
+        throw eRisk;
+      }
+      if (sc >= 400) {
+        var eHttp = new Error('HTTP ' + sc + (body ? (' ' + body.slice(0, 80)) : ''));
+        eHttp.httpStatus = sc;
+        eHttp.body = body;
+        throw eHttp;
+      }
+      return body;
+    })
+  ]);
+  return race;
+}
+
+function apiPost(functionId, body, appid, runtime) {
+  var rt = runtime || {};
+  var cookie = rt.cookie !== undefined ? rt.cookie : loadStoredCookie();
+  var ua = rt.ua || loadStoredUA();
+  var url = 'https://api.m.jd.com/client.action?functionId=' + functionId +
+    '&appid=' + encodeURIComponent(appid || 'newtry') +
+    '&client=wh5&clientVersion=13.6.1';
+  return fetchText(url, {
+    method: 'POST',
+    forceDirect: rt.forceDirect !== false,
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+      'Origin': 'https://prodev.m.jd.com',
+      'Referer': TRIAL_PAGE_URL,
+      'User-Agent': ua,
+      'Cookie': cookie
+    },
+    body: 'body=' + encodeURIComponent(JSON.stringify(body || {}))
+  }).then(function (txt) {
+    debug(txt, functionId);
+    var j;
+    try { j = JSON.parse(txt); } catch (e) { throw new Error('响应非 JSON: ' + String(txt).slice(0, 120)); }
+    return j;
+  });
+}
+
+function isApiOk(j) {
+  if (!j) return false;
+  var code = j.code === undefined || j.code === null ? '' : String(j.code);
+  if (code === '0') return true;
+  if (j.success === true && (code === '' || code === '0' || code === '1')) return true;
+  return false;
+}
+
+function isRiskMessage(msg) {
+  return /验证|频繁|风控|安全|黑名单|滑块|异常|火爆|繁忙|limit|risk|captcha/i.test(String(msg || ''));
+}
+
+function extractReactData(html) {
+  var src = String(html || '');
+  var m = src.match(/window\.__react_data__\s*=\s*/);
+  if (!m) return null;
+  var at = m.index;
+  var i = src.indexOf('{', at + m[0].length - 1);
+  if (i < 0) return null;
+  var depth = 0, instr = false, esc = false, quote = '';
+  for (var k = i; k < src.length; k++) {
+    var c = src.charAt(k);
+    if (instr) {
+      if (esc) { esc = false; }
+      else if (c === '\\') { esc = true; }
+      else if (c === quote) { instr = false; }
+    } else {
+      if (c === '"' || c === "'") { instr = true; quote = c; }
+      else if (c === '{') { depth++; }
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          try { return JSON.parse(src.slice(i, k + 1)); } catch (e) { $.log('[jd-shiyong] react_data JSON parse fail: ' + e); return null; }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findFeedList(data) {
+  var found = null;
+  function walk(o, d) {
+    if (found || o === null || typeof o !== 'object' || d > 80) return;
+    if (Array.isArray(o)) {
+      for (var i = 0; i < o.length; i++) { walk(o[i], d + 1); if (found) return; }
+      return;
+    }
+    if (Array.isArray(o.feedList) && o.feedList.length && o.feedList[0] && (o.feedList[0].skuTitle || o.feedList[0].sku)) {
+      found = o.feedList; return;
+    }
+    var keys = Object.keys(o);
+    for (var k = 0; k < keys.length; k++) { walk(o[keys[k]], d + 1); if (found) return; }
+  }
+  walk(data, 0);
+  return found || [];
+}
+
+function parseCst(s) {
+  if (!s) return 0;
+  var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return 0;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 8, +m[5], +m[6]);
+}
+
+function dateKey(ts) {
+  return new Date(ts + 8 * 3600000).toISOString().slice(0, 10);
+}
+
+function classify(title) {
+  var low = String(title || '').toLowerCase();
+  var names = Object.keys(CATEGORY_RULES);
+  for (var i = 0; i < names.length; i++) {
+    var cat = names[i];
+    var veto = CATEGORY_VETO[cat] || [];
+    var blocked = false;
+    for (var v = 0; v < veto.length; v++) { if (low.indexOf(String(veto[v]).toLowerCase()) >= 0) { blocked = true; break; } }
+    if (blocked) continue;
+    var kws = CATEGORY_RULES[cat];
+    for (var k = 0; k < kws.length; k++) {
+      if (low.indexOf(String(kws[k]).toLowerCase()) >= 0) return cat;
+    }
+  }
+  if (/(\d{2}\s*(?:度|%\s*vol))/i.test(String(title || ''))) {
+    var low2 = low;
+    var v2 = CATEGORY_VETO['酒'];
+    for (var z = 0; z < v2.length; z++) { if (low2.indexOf(String(v2[z]).toLowerCase()) >= 0) return '其他'; }
+    return '酒';
+  }
+  return '其他';
+}
+
+function winRate(supply, applicants) {
+  var q = toNumber(supply, NaN), a = toNumber(applicants, NaN);
+  if (!isFinite(q) || !isFinite(a) || q <= 0 || a < 0) return null;
+  return q / (q + a);
+}
+
+function scoreOf(c, cfg) {
+  var valueScore = Math.min(Math.max(c.price, 0) / 500, 1);
+  var compScore = c.rate === null ? 0.5 : Math.min(c.rate / 0.01, 1);
+  var kwScore = cfg.keywords.length ? c.keywordHits / cfg.keywords.length : 0.5;
+  var total = 0.40 * valueScore + 0.45 * compScore + 0.15 * kwScore;
+  if (c.amber) total -= 0.05;
+  return Math.round(total * 1000) / 10;
+}
+
+function buildCandidates(feedList, cfg, nowMs) {
+  var out = [];
+  for (var i = 0; i < feedList.length; i++) {
+    var raw = feedList[i] || {};
+    var title = String(raw.skuTitle || '').trim();
+    if (!title) continue;
+    var low = title.toLowerCase();
+    var hits = 0, hit = false;
+    for (var k = 0; k < cfg.keywords.length; k++) {
+      if (low.indexOf(cfg.keywords[k].toLowerCase()) >= 0) { hit = true; hits++; }
+    }
+    if (!hit) continue;
+    var excluded = false;
+    for (var e = 0; e < cfg.excludes.length; e++) {
+      if (cfg.excludes[e] && low.indexOf(cfg.excludes[e].toLowerCase()) >= 0) { excluded = true; break; }
+    }
+    if (excluded) continue;
+    if (Number(raw.activityStatus) !== 1) continue;
+    if (raw.applyState !== null && raw.applyState !== undefined && Number(raw.applyState) !== 0) continue;
+    if (raw.skuHasStock === false || raw.skuHasStock === '0' || raw.skuHasStock === 0) continue;
+    var endTs = parseCst(raw.endTime);
+    if (endTs && endTs <= nowMs) continue;
+    var aid = raw.trialActivityId !== null && raw.trialActivityId !== undefined ? String(raw.trialActivityId) : '';
+    if (!aid && raw.mSchema) {
+      var mm = String(raw.mSchema).match(/[?&]activityId=(\d+)/);
+      if (mm) aid = mm[1];
+    }
+    if (!aid) continue;
+    var price = toNumber(raw.jdPrice, 0);
+    if (cfg.minPrice > 0 && price < cfg.minPrice) continue;
+    if (cfg.maxPrice > 0 && price > cfg.maxPrice) continue;
+    var supply = toNumber(raw.supplyNum, NaN);
+    var applicants = toNumber(raw.applyNum, NaN);
+    var rate = winRate(supply, applicants);
+    if (cfg.minWinRate > 0 && rate !== null && rate < cfg.minWinRate) continue;
+    if (cfg.maxApplicantsPerQuota > 0 && isFinite(supply) && supply > 0 && isFinite(applicants) && (applicants / supply) > cfg.maxApplicantsPerQuota) continue;
+    var tp = toNumber(raw.ysasTrialPrice !== null && raw.ysasTrialPrice !== undefined ? raw.ysasTrialPrice : raw.trialPrice, 0.01);
+    if (tp > 0.01 && !cfg.acceptPaid) continue;
+    var cat = classify(title);
+    var prIdx = cfg.priority.indexOf(cat);
+    if (prIdx < 0) prIdx = cfg.priority.length;
+    var req = toNumber(raw.trialRequirement, 0);
+    var amber = (req === 2 || req === 7);
+    var c = {
+      aid: aid, sku: String(raw.sku || ''), title: title, price: price,
+      supply: supply, applicants: applicants, rate: rate, trialPrice: tp,
+      cat: cat, prIdx: prIdx, req: req, amber: amber, keywordHits: hits,
+      endTime: String(raw.endTime || ''), shopName: String(raw.shopName || ''),
+      score: 0
+    };
+    c.score = scoreOf(c, cfg);
+    out.push(c);
+  }
+  out.sort(function (a, b) {
+    if (a.prIdx !== b.prIdx) return a.prIdx - b.prIdx;
+    if (b.score !== a.score) return b.score - a.score;
+    var ra = a.rate === null ? -1 : a.rate, rb = b.rate === null ? -1 : b.rate;
+    return rb - ra;
+  });
+  return out;
+}
+
+function checkDetail(c, d, cfg) {
+  if (!d) return '无详情';
+  if (Number(d.activityStatus) !== 1) return '活动非进行中';
+  if (d.nowTime && d.activityEndTime && Number(d.activityEndTime) <= Number(d.nowTime)) return '已结束';
+  if (d.applyState !== null && d.applyState !== undefined && Number(d.applyState) !== 0) return '已申请过';
+  if (d.skuHasStock === false || d.skuHasStock === '0' || d.skuHasStock === 0) return '无库存';
+  var op = toNumber(d.orderPrice, 0.01);
+  if (op > 0.01 && !cfg.acceptPaid) return '需付' + op + '元';
+  var freight = toNumber(d.freight, 0);
+  if (freight > 0 && !cfg.acceptFreight) return '需运费' + freight + '元';
+  var req = toNumber(d.trialRequirement, c.req);
+  if ((req === 6 || req === 9 || req === 12) && !cfg.acceptAllRequirements) return '需' + (REQ_NAMES[req] || ('条件' + req));
+  if (req === 7 && !cfg.acceptPlus) return 'PLUS专享';
+  if (req === 2 && !cfg.acceptFollow) return '需关注店铺';
+  if (d.taskInfo && d.taskInfo.eligible === false) {
+    return '未满足条件' + (d.taskInfo.taskContent ? '（' + String(d.taskInfo.taskContent).slice(0, 30) + '）' : '');
+  }
+  return '';
+}
+
+function loadState() {
+  var st = null;
+  try { st = $.getdata(STATE_KEY); } catch (e) { st = null; }
+  var s = null;
+  if (st) { try { s = JSON.parse(st); } catch (e2) { s = null; } }
+  if (!s || typeof s !== 'object') s = {};
+  if (!s.appliedIds || typeof s.appliedIds !== 'object') s.appliedIds = {};
+  if (!Array.isArray(s.history)) s.history = [];
+  s.appliedToday = toNumber(s.appliedToday, 0);
+  s.lastApplyAt = toNumber(s.lastApplyAt, 0);
+  s.cooldownUntil = toNumber(s.cooldownUntil, 0);
+  s.quotaExhaustedDate = String(s.quotaExhaustedDate || '');
+  s.exhaustedNotifiedDate = String(s.exhaustedNotifiedDate || '');
+  return s;
+}
+
+function saveState(s) {
+  try {
+    var ids = Object.keys(s.appliedIds || {});
+    if (ids.length > 500) {
+      ids.sort(function (a, b) { return (s.appliedIds[a].at || 0) - (s.appliedIds[b].at || 0); });
+      for (var i = 0; i < ids.length - 500; i++) delete s.appliedIds[ids[i]];
+    }
+    if (s.history && s.history.length > 100) s.history = s.history.slice(-100);
+    $.setdata(JSON.stringify(s), STATE_KEY);
+  } catch (e) { $.log('[jd-shiyong] state save error: ' + e); }
+}
+
+function shortTitle(t) {
+  var s = String(t || '');
+  return s.length > 28 ? s.slice(0, 28) + '…' : s;
+}
+
+function safeActivityIdValue(aid) {
+  var n = Number(aid);
+  return (isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER && String(n) === String(aid)) ? n : String(aid);
+}
+
+async function run() {
+  var cfg = loadConfig();
+  var state = loadState();
+  var now = Date.now();
+  var today = dateKey(now);
+  if (state.date !== today) {
+    state.date = today;
+    state.appliedToday = 0;
+    state.quotaExhaustedDate = '';
+    state.exhaustedNotifiedDate = '';
+  }
+
+  // ===== 前置 0 请求智能跳过（参照 LH.js，避免达上限或风控期重复打点）=====
+  if (cfg.autoApply && (state.appliedToday >= 5 || state.quotaExhaustedDate === today)) {
+    $.log('✅ 今日(' + today + ')试用额度已用完或达本地上限(' + state.appliedToday + '/5)，前置 0 请求自动跳过');
+    saveState(state);
+    return;
+  }
+  if (cfg.autoApply && state.cooldownUntil && now < state.cooldownUntil) {
+    var leftMin = Math.ceil((state.cooldownUntil - now) / 60000);
+    $.log('🛡️ 处于风控冷却熔断期，剩余约 ' + leftMin + ' 分钟，0 请求自动跳过');
+    saveState(state);
+    return;
+  }
+  if (cfg.autoApply && cfg.minIntervalSec > 0 && state.lastApplyAt && (now - state.lastApplyAt) < cfg.minIntervalSec * 1000) {
+    var leftSec = Math.ceil((cfg.minIntervalSec * 1000 - (now - state.lastApplyAt)) / 1000);
+    $.log('⏳ 距上次申请不足 ' + cfg.minIntervalSec + ' 秒（还差 ' + leftSec + ' 秒），0 请求自动跳过');
+    saveState(state);
+    return;
+  }
+
+  if (!cfg.keywords.length) {
+    pushNotify('京东试用', '配置缺失', '请设置 keywords（关键词必填）；只读检查也需关键词。');
+    saveState(state);
+    return;
+  }
+  var cookie = loadStoredCookie(cfg);
+  if (!cookie) {
+    pushNotify('京东试用', '没有 Cookie', '请把本文件配置为 rewrite script-request-header 并在京东 App 打开试用页刷新，或手动写入 $prefs jd_shiyong_cookie。');
+    saveState(state);
+    return;
+  }
+
+  var ua = loadStoredUA();
+  var runtime = { cookie: cookie, ua: ua, forceDirect: cfg.forceDirect };
+
+  // 启动随机抖动 3~10 秒（打破 Cron 精确整秒触发规律，同时兼顾圈X执行时限）
+  var startJitter = randInt(3, 10);
+  $.log('🎲 防周期风控随机延迟启动 ' + startJitter + ' 秒...');
+  await $.wait(startJitter * 1000);
+
+  var html;
+  try {
+    html = await fetchText(TRIAL_PAGE_URL, {
+      forceDirect: cfg.forceDirect,
+      headers: {
+        'User-Agent': ua,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+        'Cookie': cookie
+      }
+    });
+  } catch (e) {
+    if (e && e.isRisk) {
+      state.cooldownUntil = Date.now() + cfg.riskCooldownMin * 60000;
+      pushNotify('京东试用', '页面风控拦截', String(e.message || e) + '，已熔断冷却 ' + cfg.riskCooldownMin + ' 分钟');
+    } else {
+      pushNotify('京东试用', '页面获取失败', String(e.message || e));
+    }
+    saveState(state);
+    return;
+  }
+  var data = extractReactData(html);
+  if (!data) {
+    var hint = (/登录|plogin/.test(html) ? '疑似登录态失效，请刷新 Cookie。' : '页面结构可能变化。');
+    pushNotify('京东试用', '页面解析失败', '未找到 window.__react_data__。' + hint);
+    saveState(state);
+    return;
+  }
+  var feed = findFeedList(data);
+  if (!feed.length) {
+    pushNotify('京东试用', '列表为空', 'react_data 中未找到 feedList；可能活动改版。');
+    saveState(state);
+    return;
+  }
+
+  var allCands = buildCandidates(feed, cfg, Date.now());
+  var cands = allCands.filter(function (c) { return !state.appliedIds[c.aid]; });
+  var ledgerSkipped = allCands.length - cands.length;
+
+  // 页面加载与额度接口之间短暂随机停顿
+  await $.wait(randInt(1000, 2000));
+
+  var remaining = null;
+  try {
+    var q = await apiPost('try_rafflecount', {}, 'newtry', runtime);
+    if (isApiOk(q) && q.data) remaining = toNumber(q.data.remainingNum, null);
+    else if (q && String(q.code) === '-600') {
+      pushNotify('京东试用', '登录失效', String(q.message || '请先登录'));
+      saveState(state);
+      return;
+    }
+  } catch (e) {
+    if (e && e.isRisk) {
+      state.cooldownUntil = Date.now() + cfg.riskCooldownMin * 60000;
+      pushNotify('京东试用', '额度查询风控', String(e.message || e) + '，已熔断冷却 ' + cfg.riskCooldownMin + ' 分钟');
+      saveState(state);
+      return;
+    }
+    $.log('[jd-shiyong] quota api error: ' + e);
+  }
+
+  if (cfg.autoApply && remaining !== null && remaining <= 0) {
+    state.quotaExhaustedDate = today;
+    if (state.exhaustedNotifiedDate !== today) {
+      state.exhaustedNotifiedDate = today;
+      pushNotify('京东试用', '今日额度已用完', 'remainingNum=0；本地已申请 ' + state.appliedToday + ' 次，今日后续任务将自动跳过。');
+    } else {
+      $.log('ℹ️ 今日额度已用完（remainingNum=0），静默跳过');
+    }
+    saveState(state);
+    return;
+  }
+
+  if (!cands.length) {
+    var emptyMsg = '列表 ' + feed.length + ' 条，筛选后 0 条' + (ledgerSkipped ? '（台账跳过 ' + ledgerSkipped + '）' : '') +
+      '；剩余额度 ' + (remaining === null ? '未知' : remaining) + '。';
+    if (!cfg.autoApply || cfg.notifyOnEmpty) {
+      pushNotify('京东试用', cfg.autoApply ? '无符合条件' : '只读巡检完成', emptyMsg);
+    } else {
+      $.log('ℹ️ 本轮无符合条件商品（静默）：' + emptyMsg);
+    }
+    saveState(state);
+    return;
+  }
+
+  var matched = [];
+  var applied = [];
+  var skipped = [];
+  var stopped = '';
+  var hitRisk = false;
+  var detailChecks = 0;
+  var appliedThisRun = 0;
+  var i = 0;
+
+  while (i < cands.length && detailChecks < cfg.maxDetailChecks) {
+    if (cfg.autoApply && appliedThisRun >= cfg.maxPerRun) break;
+    if (cfg.autoApply && remaining !== null && remaining <= 0) {
+      state.quotaExhaustedDate = today;
+      stopped = '今日额度已用完';
+      break;
+    }
+    if (cfg.autoApply && state.appliedToday >= 5) { stopped = '本地每日上限'; break; }
+    if (cfg.autoApply && cfg.minIntervalSec > 0 && state.lastApplyAt && (Date.now() - state.lastApplyAt) < cfg.minIntervalSec * 1000) {
+      stopped = '距上次申请不足 ' + cfg.minIntervalSec + ' 秒，等待下次定时任务';
+      break;
+    }
+
+    // 多次详情请求之间加入 1~2.5 秒随机防频控延迟
+    if (detailChecks > 0) {
+      await $.wait(randInt(1000, 2500));
+    }
+
+    var c = cands[i++];
+    detailChecks++;
+    var dj;
+    try {
+      dj = await apiPost('try_detail', { activityId: String(c.aid) }, 'newtry', runtime);
+    } catch (e) {
+      if (e && e.isRisk) {
+        hitRisk = true;
+        stopped = '详情接口触发风控: ' + (e.message || e);
+        break;
+      }
+      skipped.push(shortTitle(c.title) + '：详情请求失败');
+      continue;
+    }
+    if (!isApiOk(dj) && !(dj && dj.data)) {
+      if (dj && String(dj.code) === '-600') { stopped = '登录态失效，请刷新 Cookie'; break; }
+      var dMsg = String(dj && (dj.message || dj.msg) || '详情失败');
+      if (isRiskMessage(dMsg)) {
+        hitRisk = true;
+        stopped = '详情接口风控拦截: ' + dMsg;
+        break;
+      }
+      skipped.push(shortTitle(c.title) + '：' + dMsg.slice(0, 30));
+      continue;
+    }
+    var d = dj && dj.data ? dj.data : null;
+    var reason = checkDetail(c, d, cfg);
+    if (reason) { skipped.push(shortTitle(c.title) + '：' + reason); continue; }
+
+    if (!cfg.autoApply) {
+      matched.push(c);
+      if (matched.length >= 5) break;
+      continue;
+    }
+
+    // 查看详情后模拟真人停顿 1~2 秒再点击申请
+    await $.wait(randInt(1000, 2000));
+
+    var aj;
+    try {
+      aj = await apiPost('try_apply', { activityId: safeActivityIdValue(c.aid) }, 'newtry', runtime);
+    } catch (e) {
+      if (e && e.isRisk) hitRisk = true;
+      stopped = '申请请求失败: ' + (e.message || e);
+      break;
+    }
+    var msg = String(aj && (aj.message || aj.msg) || '');
+    var text = JSON.stringify(aj || {});
+    var ok = isApiOk(aj) || /申请成功/.test(text);
+    if (ok) {
+      var at = Date.now();
+      state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: at, price: c.price };
+      state.appliedToday = (state.appliedToday || 0) + 1;
+      state.lastApplyAt = at;
+      state.history.push({ at: at, aid: c.aid, sku: c.sku, title: shortTitle(c.title), price: c.price, result: 'applied' });
+      applied.push(c);
+      appliedThisRun++;
+      if (remaining !== null) {
+        remaining = Math.max(0, remaining - 1);
+        if (remaining <= 0) state.quotaExhaustedDate = today;
+      }
+      saveState(state);
+      $.log('✅ [jd-shiyong] 申请成功: ' + c.title + ' (' + c.aid + ')');
+    } else if (/已申请|已参与|重复申请/.test(msg)) {
+      state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: Date.now(), price: c.price, result: 'already' };
+      skipped.push(shortTitle(c.title) + '：已申请过');
+      saveState(state);
+    } else {
+      $.log('⚠️ [jd-shiyong] apply failed: ' + text.slice(0, 200));
+      if (/次数|额度|上限/.test(msg)) {
+        state.quotaExhaustedDate = today;
+        stopped = '今日额度已用完: ' + msg;
+        saveState(state);
+        break;
+      }
+      if (/登录/.test(msg) || (aj && String(aj.code) === '-600')) {
+        stopped = '登录态失效: ' + msg;
+        saveState(state);
+        break;
+      }
+      if (isRiskMessage(msg) || /失败/.test(msg)) {
+        if (isRiskMessage(msg)) hitRisk = true;
+        stopped = '申请失败: ' + msg;
+        state.history.push({ at: Date.now(), aid: c.aid, sku: c.sku, title: shortTitle(c.title), result: 'failed', message: msg });
+        saveState(state);
+        break;
+      }
+      skipped.push(shortTitle(c.title) + '：' + (msg || '申请失败'));
+    }
+  }
+
+  if (hitRisk) {
+    state.cooldownUntil = Date.now() + cfg.riskCooldownMin * 60000;
+    stopped += '（已风控熔断冷却 ' + cfg.riskCooldownMin + ' 分钟）';
+  }
+  saveState(state);
+
+  var mode = cfg.autoApply ? '自动申请' : '只读巡检';
+  var lines = [mode + '｜筛选 ' + allCands.length + ' 条｜额度 ' + (remaining === null ? '未知' : remaining)];
+  if (cfg.autoApply) {
+    if (applied.length) {
+      lines.push('本轮申请成功 ' + applied.length + ' 笔：');
+      for (var a = 0; a < applied.length && a < 3; a++) lines.push((a + 1) + '. ' + shortTitle(applied[a].title) + ' ¥' + applied[a].price);
+    } else {
+      lines.push('本轮未申请。');
+    }
+  } else {
+    if (matched.length) {
+      lines.push('符合条件 ' + matched.length + ' 个：');
+      for (var m = 0; m < matched.length && m < 5; m++) lines.push((m + 1) + '. ' + shortTitle(matched[m].title) + ' ¥' + matched[m].price + ' 中签率' + (matched[m].rate === null ? '-' : Math.round(matched[m].rate * 1000) / 10 + '%'));
+    } else {
+      lines.push('没有符合全部条件的商品。');
+    }
+  }
+  if (skipped.length) lines.push('跳过 ' + skipped.length + ' 个（' + skipped[0] + (skipped.length > 1 ? ' 等' : '') + '）');
+  if (stopped) lines.push('停止原因：' + stopped);
+
+  // 仅在有实质结果（申请成功、只读巡检、风控/登录异常或开启空通知）时推送，避免频繁打扰
+  var shouldNotify = !cfg.autoApply || applied.length > 0 || hitRisk || /登录|失败/.test(stopped) || cfg.notifyOnEmpty;
+  if (shouldNotify) {
+    pushNotify('京东试用', cfg.autoApply ? (applied.length ? '申请成功 ' + applied.length + ' 笔' : (hitRisk ? '触发风控冷却' : '任务停止')) : '只读巡检', lines.join('\n'));
+  } else {
+    $.log('ℹ️ 本轮执行摘要（静默）：\n' + lines.join('\n'));
+  }
+}
+
+// 抓取 Cookie 与真实 UA（rewrite: script-request-header；与定时任务共用同一文件）
+function getCookie() {
+  try {
+    if (typeof $request === 'undefined' || !$request) return;
+    if ($request.method === 'OPTIONS') return;
+    var header = ObjectKeys2LowerCase($request.headers || {});
+    var cookie = header.cookie || '';
+    if (!cookie) { $.log('[jd-shiyong] 请求头无 Cookie'); return; }
+    var url = String($request.url || '');
+    if (!/jd\.com/i.test(url)) { $.log('[jd-shiyong] 非 jd.com 请求，忽略'); return; }
+
+    var store = {};
+    var old = '';
+    try { old = $.getdata(ckName) || ''; } catch (e) { old = ''; }
+    var sources = [old, cookie];
+    for (var s = 0; s < sources.length; s++) {
+      String(sources[s] || '').split(';').forEach(function (p) {
+        var idx = p.indexOf('=');
+        if (idx > 0) {
+          var k = p.slice(0, idx).trim();
+          var v = p.slice(idx + 1).trim();
+          // 拒绝空值覆盖已有有效凭证
+          if (k && v !== '') {
+            store[k] = v;
+          }
+        }
+      });
+    }
+
+    // 同步保存真实客户端 UA（避免使用过旧的固定 UA）
+    var reqUA = header['user-agent'] || '';
+    if (reqUA && /jdapp|Mobile/i.test(reqUA)) {
+      var oldUA = '';
+      try { oldUA = $.getdata(UA_KEY) || ''; } catch (e) { oldUA = ''; }
+      if (reqUA !== oldUA) {
+        $.setdata(reqUA, UA_KEY);
+      }
+    }
+
+    // 只在拿到有效登录态时保存，避免把匿名 Cookie 覆盖进去
+    if (store.thor || store.pt_key || store.pin) {
+      // 优先收敛保留核心登录/风控字段；若总字段不多则全保留，避免 Cookie 无限膨胀
+      var allKeys = Object.keys(store);
+      var keepKeys = allKeys.length > 25
+        ? allKeys.filter(function (k) { return CORE_COOKIE_KEYS.has(k); })
+        : allKeys;
+      var parts = [];
+      for (var j = 0; j < keepKeys.length; j++) parts.push(keepKeys[j] + '=' + store[keepKeys[j]]);
+      var nextCookie = parts.join('; ');
+
+      // 仅在关键登录字段发生变化时写入并提示，避免反复重写刷盘与弹窗刷屏
+      var oldMap = {};
+      String(old || '').split(';').forEach(function (p) {
+        var idx = p.indexOf('=');
+        if (idx > 0) oldMap[p.slice(0, idx).trim()] = p.slice(idx + 1).trim();
+      });
+      var authChanged = (oldMap.pt_key !== store.pt_key) || (oldMap.thor !== store.thor) || (oldMap.pin !== store.pin) || !old;
+
+      if (nextCookie !== old) {
+        $.setdata(nextCookie, ckName);
+        $.log('[jd-shiyong] Cookie 已更新');
+      }
+      if (authChanged) {
+        $.msg($.name, '🎉获取Cookie成功!', '已同步保存最新登录态与设备 UA');
+      }
+    } else {
+      $.log('[jd-shiyong] Cookie 中无登录态，未保存');
+    }
+  } catch (e) {
+    $.log('[jd-shiyong] getCookie error: ' + e);
+  }
+}
+
+async function main() {
+  $.notifyMsg = [];
+  $.title = "";
+  $.avatar = "";
+  $.ckStatus = true;
+  try {
+    await run();
+  } finally {
+    try { await sendMsg($.notifyMsg.join("\n")); } catch (e) { $.log('[jd-shiyong] sendMsg error: ' + e); }
+  }
+}
+
+// 主程序执行入口（参照 LH.js：rewrite 走抓 Cookie 并原样放行，定时任务走 main）
+const isRewrite = typeof $request !== "undefined";
+!(async () => {
+  try {
+    if (isRewrite) {
+      await getCookie();
+    } else {
+      await main();
+    }
+  } catch (e) {
+    throw e;
+  }
+})()
+  .catch((e) => { $.logErr(e); $.msg($.name, `⛔️ script run error!`, e.message || e); })
+  .finally(async () => {
+    // 圈X Rewrite 必须返回空对象 {} 放行原请求，定时任务直接 $.done()
+    $.done(isRewrite ? {} : undefined);
+  });
+
+async function sendMsg(a) { a && ($.isNode() ? (notify ? await notify.sendNotify($.name, a) : $.log(a)) : $.msg($.name, $.title || "", a, { "media-url": $.avatar })) }
+function debug(g, e = "debug") { "true" === $.is_debug && ($.log(`\n-----------${e}------------\n`), $.log("string" == typeof g ? g : $.toStr(g) || `debug error => t=${g}`), $.log(`\n-----------${e}------------\n`)) }
+//From xream's ObjectKeys2LowerCase
+function ObjectKeys2LowerCase(obj) { return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v])) };
+//From chavyleung's Env.js
+function Env(t, e) { class s { constructor(t) { this.env = t } send(t, e = "GET") { t = "string" == typeof t ? { url: t } : t; let s = this.get; return "POST" === e && (s = this.post), new Promise(((e, r) => { s.call(this, t, ((t, s, a) => { t ? r(t) : e(s) })) })) } get(t) { return this.send.call(this.env, t) } post(t) { return this.send.call(this.env, t, "POST") } } return new class { constructor(t, e) { this.name = t, this.http = new s(this), this.data = null, this.dataFile = "box.dat", this.logs = [], this.isMute = !1, this.isNeedRewrite = !1, this.logSeparator = "\n", this.encoding = "utf-8", this.startTime = (new Date).getTime(), Object.assign(this, e), this.log("", `🔔${this.name}, 开始!`) } getEnv() { return "undefined" != typeof $environment && $environment["surge-version"] ? "Surge" : "undefined" != typeof $environment && $environment["stash-version"] ? "Stash" : "undefined" != typeof module && module.exports ? "Node.js" : "undefined" != typeof $task ? "Quantumult X" : "undefined" != typeof $loon ? "Loon" : "undefined" != typeof $rocket ? "Shadowrocket" : void 0 } isNode() { return "Node.js" === this.getEnv() } isQuanX() { return "Quantumult X" === this.getEnv() } isSurge() { return "Surge" === this.getEnv() } isLoon() { return "Loon" === this.getEnv() } isShadowrocket() { return "Shadowrocket" === this.getEnv() } isStash() { return "Stash" === this.getEnv() } toObj(t, e = null) { try { return JSON.parse(t) } catch { return e } } toStr(t, e = null) { try { return JSON.stringify(t) } catch { return e } } getjson(t, e) { let s = e; if (this.getdata(t)) try { s = JSON.parse(this.getdata(t)) } catch { } return s } setjson(t, e) { try { return this.setdata(JSON.stringify(t), e) } catch { return !1 } } getScript(t) { return new Promise((e => { this.get({ url: t }, ((t, s, r) => e(r))) })) } runScript(t, e) { return new Promise((s => { let r = this.getdata("@chavy_boxjs_userCfgs.httpapi"); r = r ? r.replace(/\n/g, "").trim() : r; let a = this.getdata("@chavy_boxjs_userCfgs.httpapi_timeout"); a = a ? 1 * a : 20, a = e && e.timeout ? e.timeout : a; const [i, o] = r.split("@"), n = { url: `http://${o}/v1/scripting/evaluate`, body: { script_text: t, mock_type: "cron", timeout: a }, headers: { "X-Key": i, Accept: "*/*" }, timeout: a }; this.post(n, ((t, e, r) => s(r))) })).catch((t => this.logErr(t))) } loaddata() { if (!this.isNode()) return {}; { this.fs = this.fs ? this.fs : require("fs"), this.path = this.path ? this.path : require("path"); const t = this.path.resolve(this.dataFile), e = this.path.resolve(process.cwd(), this.dataFile), s = this.fs.existsSync(t), r = !s && this.fs.existsSync(e); if (!s && !r) return {}; { const r = s ? t : e; try { return JSON.parse(this.fs.readFileSync(r)) } catch (t) { return {} } } } } writedata() { if (this.isNode()) { this.fs = this.fs ? this.fs : require("fs"), this.path = this.path ? this.path : require("path"); const t = this.path.resolve(this.dataFile), e = this.path.resolve(process.cwd(), this.dataFile), s = this.fs.existsSync(t), r = !s && this.fs.existsSync(e), a = JSON.stringify(this.data); s ? this.fs.writeFileSync(t, a) : r ? this.fs.writeFileSync(e, a) : this.fs.writeFileSync(t, a) } } lodash_get(t, e, s = void 0) { const r = e.replace(/\[(\d+)\]/g, ".$1").split("."); let a = t; for (const t of r) if (a = Object(a)[t], void 0 === a) return s; return a } lodash_set(t, e, s) { return Object(t) !== t || (Array.isArray(e) || (e = e.toString().match(/[^.[\]]+/g) || []), e.slice(0, -1).reduce(((t, s, r) => Object(t[s]) === t[s] ? t[s] : t[s] = Math.abs(e[r + 1]) >> 0 == +e[r + 1] ? [] : {}), t)[e[e.length - 1]] = s), t } getdata(t) { let e = this.getval(t); if (/^@/.test(t)) { const [, s, r] = /^@(.*?)\.(.*?)$/.exec(t), a = s ? this.getval(s) : ""; if (a) try { const t = JSON.parse(a); e = t ? this.lodash_get(t, r, "") : e } catch (t) { e = "" } } return e } setdata(t, e) { let s = !1; if (/^@/.test(e)) { const [, r, a] = /^@(.*?)\.(.*?)$/.exec(e), i = this.getval(r), o = r ? "null" === i ? null : i || "{}" : "{}"; try { const e = JSON.parse(o); this.lodash_set(e, a, t), s = this.setval(JSON.stringify(e), r) } catch (e) { const i = {}; this.lodash_set(i, a, t), s = this.setval(JSON.stringify(i), r) } } else s = this.setval(t, e); return s } getval(t) { switch (this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": return $persistentStore.read(t); case "Quantumult X": return $prefs.valueForKey(t); case "Node.js": return this.data = this.loaddata(), this.data[t]; default: return this.data && this.data[t] || null } } setval(t, e) { switch (this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": return $persistentStore.write(t, e); case "Quantumult X": return $prefs.setValueForKey(t, e); case "Node.js": return this.data = this.loaddata(), this.data[e] = t, this.writedata(), !0; default: return this.data && this.data[e] || null } } initGotEnv(t) { this.got = this.got ? this.got : require("got"), this.cktough = this.cktough ? this.cktough : require("tough-cookie"), this.ckjar = this.ckjar ? this.ckjar : new this.cktough.CookieJar, t && (t.headers = t.headers ? t.headers : {}, void 0 === t.headers.Cookie && void 0 === t.cookieJar && (t.cookieJar = this.ckjar)) } get(t, e = (() => { })) { switch (t.headers && (delete t.headers["Content-Type"], delete t.headers["Content-Length"], delete t.headers["content-type"], delete t.headers["content-length"]), t.params && (t.url += "?" + this.queryStr(t.params)), void 0 === t.followRedirect || t.followRedirect || ((this.isSurge() || this.isLoon()) && (t["auto-redirect"] = !1), this.isQuanX() && (t.opts ? t.opts.redirection = !1 : t.opts = { redirection: !1 })), this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": default: this.isSurge() && this.isNeedRewrite && (t.headers = t.headers || {}, Object.assign(t.headers, { "X-Surge-Skip-Scripting": !1 })), $httpClient.get(t, ((t, s, r) => { !t && s && (s.body = r, s.statusCode = s.status ? s.status : s.statusCode, s.status = s.statusCode), e(t, s, r) })); break; case "Quantumult X": this.isNeedRewrite && (t.opts = t.opts || {}, Object.assign(t.opts, { hints: !1 })), $task.fetch(t).then((t => { const { statusCode: s, statusCode: r, headers: a, body: i, bodyBytes: o } = t; e(null, { status: s, statusCode: r, headers: a, body: i, bodyBytes: o }, i, o) }), (t => e(t && t.error || "UndefinedError"))); break; case "Node.js": let s = require("iconv-lite"); this.initGotEnv(t), this.got(t).on("redirect", ((t, e) => { try { if (t.headers["set-cookie"]) { const s = t.headers["set-cookie"].map(this.cktough.Cookie.parse).toString(); s && this.ckjar.setCookieSync(s, null), e.cookieJar = this.ckjar } } catch (t) { this.logErr(t) } })).then((t => { const { statusCode: r, statusCode: a, headers: i, rawBody: o } = t, n = s.decode(o, this.encoding); e(null, { status: r, statusCode: a, headers: i, rawBody: o, body: n }, n) }), (t => { const { message: r, response: a } = t; e(r, a, a && s.decode(a.rawBody, this.encoding)) })) } } post(t, e = (() => { })) { const s = t.method ? t.method.toLocaleLowerCase() : "post"; switch (t.body && t.headers && !t.headers["Content-Type"] && !t.headers["content-type"] && (t.headers["content-type"] = "application/x-www-form-urlencoded"), t.headers && (delete t.headers["Content-Length"], delete t.headers["content-length"]), void 0 === t.followRedirect || t.followRedirect || ((this.isSurge() || this.isLoon()) && (t["auto-redirect"] = !1), this.isQuanX() && (t.opts ? t.opts.redirection = !1 : t.opts = { redirection: !1 })), this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": default: this.isSurge() && this.isNeedRewrite && (t.headers = t.headers || {}, Object.assign(t.headers, { "X-Surge-Skip-Scripting": !1 })), $httpClient[s](t, ((t, s, r) => { !t && s && (s.body = r, s.statusCode = s.status ? s.status : s.statusCode, s.status = s.statusCode), e(t, s, r) })); break; case "Quantumult X": t.method = s, this.isNeedRewrite && (t.opts = t.opts || {}, Object.assign(t.opts, { hints: !1 })), $task.fetch(t).then((t => { const { statusCode: s, statusCode: r, headers: a, body: i, bodyBytes: o } = t; e(null, { status: s, statusCode: r, headers: a, body: i, bodyBytes: o }, i, o) }), (t => e(t && t.error || "UndefinedError"))); break; case "Node.js": let r = require("iconv-lite"); this.initGotEnv(t); const { url: a, ...i } = t; this.got[s](a, i).then((t => { const { statusCode: s, statusCode: a, headers: i, rawBody: o } = t, n = r.decode(o, this.encoding); e(null, { status: s, statusCode: a, headers: i, rawBody: o, body: n }, n) }), (t => { const { message: s, response: a } = t; e(s, a, a && r.decode(a.rawBody, this.encoding)) })) } } time(t, e = null) { const s = e ? new Date(e) : new Date; let r = { "M+": s.getMonth() + 1, "d+": s.getDate(), "H+": s.getHours(), "m+": s.getMinutes(), "s+": s.getSeconds(), "q+": Math.floor((s.getMonth() + 3) / 3), S: s.getMilliseconds() }; /(y+)/.test(t) && (t = t.replace(RegExp.$1, (s.getFullYear() + "").substr(4 - RegExp.$1.length))); for (let e in r) new RegExp("(" + e + ")").test(t) && (t = t.replace(RegExp.$1, 1 == RegExp.$1.length ? r[e] : ("00" + r[e]).substr(("" + r[e]).length))); return t } queryStr(t) { let e = ""; for (const s in t) { let r = t[s]; null != r && "" !== r && ("object" == typeof r && (r = JSON.stringify(r)), e += `${s}=${r}&`) } return e = e.substring(0, e.length - 1), e } msg(e = t, s = "", r = "", a) { const i = t => { switch (typeof t) { case void 0: return t; case "string": switch (this.getEnv()) { case "Surge": case "Stash": default: return { url: t }; case "Loon": case "Shadowrocket": return t; case "Quantumult X": return { "open-url": t }; case "Node.js": return }case "object": switch (this.getEnv()) { case "Surge": case "Stash": case "Shadowrocket": default: return { url: t.url || t.openUrl || t["open-url"] }; case "Loon": return { openUrl: t.openUrl || t.url || t["open-url"], mediaUrl: t.mediaUrl || t["media-url"] }; case "Quantumult X": return { "open-url": t["open-url"] || t.url || t.openUrl, "media-url": t["media-url"] || t.mediaUrl, "update-pasteboard": t["update-pasteboard"] || t.updatePasteboard }; case "Node.js": return }default: return } }; if (!this.isMute) switch (this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": default: $notification.post(e, s, r, i(a)); break; case "Quantumult X": $notify(e, s, r, i(a)); case "Node.js": }if (!this.isMuteLog) { let t = ["", "==============📣系统通知📣=============="]; t.push(e), s && t.push(s), r && t.push(r), console.log(t.join("\n")), this.logs = this.logs.concat(t) } } log(...t) { t.length > 0 && (this.logs = [...this.logs, ...t]), console.log(t.join(this.logSeparator)) } logErr(t, e) { switch (this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": case "Quantumult X": default: this.log("", `❗️${this.name}, 错误!`, t); break; case "Node.js": this.log("", `❗️${this.name}, 错误!`, t.stack) } } wait(t) { return new Promise((e => setTimeout(e, t))) } done(t = {}) { const e = ((new Date).getTime() - this.startTime) / 1e3; switch (this.log("", `🔔${this.name}, 结束! 🕛 ${e} 秒`), this.log(), this.getEnv()) { case "Surge": case "Loon": case "Stash": case "Shadowrocket": case "Quantumult X": default: $done(t); break; case "Node.js": process.exit(1) } } }(t, e) }

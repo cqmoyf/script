@@ -12,13 +12,19 @@
 5、本人对任何脚本引发的问题概不负责，包括但不限于由脚本错误引起的任何损失和损害。
 6、如果任何单位或个人认为此脚本可能涉嫌侵犯其权利，应及时通知并提供身份证明，所有权证明，我们将在收到认证文件确认后删除此脚本。
 7、所有直接或间接使用、查看此脚本的人均应该仔细阅读此声明。本人保留随时更改或补充此声明的权利。一旦您使用或复制了此脚本，即视为您已接受此免责声明。
+
+Quantumult X 参考配置：
+[task_local]
 # 周一、三、五：10:19 首次运行，15:43 兜底补跑
-19 10 * * 1,3,5 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街, policy=DIRECT, enabled=true
-43 15 * * 1,3,5 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街-补签, policy=DIRECT, enabled=true
+19 10 * * 1,3,5 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街, enabled=true
+43 15 * * 1,3,5 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街-补签, enabled=true
 
 # 周二、四、六、日：08:37 首次运行，16:28 兜底补跑
-37 8 * * 2,4,6,0 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街, policy=DIRECT, enabled=true
-28 16 * * 2,4,6,0 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街-补签, policy=DIRECT, enabled=true
+37 8 * * 2,4,6,0 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街, enabled=true
+28 16 * * 2,4,6,0 https://raw.githubusercontent.com/cqmoyf/script/main/LH.js, tag=龙湖天街-补签, enabled=true
+
+[filter_local]
+HOST-SUFFIX, longfor.com, DIRECT
 ******************************************/
 
 const $ = new Env("龙湖天街");
