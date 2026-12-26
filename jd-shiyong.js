@@ -377,44 +377,60 @@ function scoreOf(c, cfg) {
   return Math.round(total * 1000) / 10;
 }
 
-function buildCandidates(feedList, cfg, nowMs) {
+function formatRate(rate) {
+  if (rate === null || rate === undefined || !isFinite(rate)) return '-';
+  return (rate * 100).toFixed(rate < 0.001 ? 3 : 2) + '%';
+}
+
+function formatReq(req, isJoinedMember) {
+  var name = REQ_NAMES[req] || (req ? ('条件' + req) : '无门槛');
+  if (req === 11 && isJoinedMember) return name + '(已入会)';
+  return name;
+}
+
+function buildCandidates(feedList, cfg, nowMs, rejectedOut) {
   var out = [];
+  var reject = function (title, price, reason) {
+    if (Array.isArray(rejectedOut)) {
+      rejectedOut.push({ title: shortTitle(title || '无标题'), price: price, reason: reason });
+    }
+  };
   for (var i = 0; i < feedList.length; i++) {
     var raw = feedList[i] || {};
     var title = String(raw.skuTitle || '').trim();
-    if (!title) continue;
+    var price = toNumber(raw.jdPrice, 0);
+    if (!title) { reject('无标题', price, '标题为空'); continue; }
     var low = title.toLowerCase();
     var hits = 0, hit = false;
     for (var k = 0; k < cfg.keywords.length; k++) {
       if (low.indexOf(cfg.keywords[k].toLowerCase()) >= 0) { hit = true; hits++; }
     }
-    if (!hit) continue;
-    var excluded = false;
+    if (!hit) { reject(title, price, '未命中关键词'); continue; }
+    var excludedWord = '';
     for (var e = 0; e < cfg.excludes.length; e++) {
-      if (cfg.excludes[e] && low.indexOf(cfg.excludes[e].toLowerCase()) >= 0) { excluded = true; break; }
+      if (cfg.excludes[e] && low.indexOf(cfg.excludes[e].toLowerCase()) >= 0) { excludedWord = cfg.excludes[e]; break; }
     }
-    if (excluded) continue;
-    if (Number(raw.activityStatus) !== 1) continue;
-    if (raw.applyState !== null && raw.applyState !== undefined && Number(raw.applyState) !== 0) continue;
-    if (raw.skuHasStock === false || raw.skuHasStock === '0' || raw.skuHasStock === 0) continue;
+    if (excludedWord) { reject(title, price, '命中排除词[' + excludedWord + ']'); continue; }
+    if (Number(raw.activityStatus) !== 1) { reject(title, price, '活动非进行中(status=' + raw.activityStatus + ')'); continue; }
+    if (raw.applyState !== null && raw.applyState !== undefined && Number(raw.applyState) !== 0) { reject(title, price, '服务端已申请(applyState=' + raw.applyState + ')'); continue; }
+    if (raw.skuHasStock === false || raw.skuHasStock === '0' || raw.skuHasStock === 0) { reject(title, price, '无库存'); continue; }
     var endTs = parseCst(raw.endTime);
-    if (endTs && endTs <= nowMs) continue;
+    if (endTs && endTs <= nowMs) { reject(title, price, '活动已结束'); continue; }
     var aid = raw.trialActivityId !== null && raw.trialActivityId !== undefined ? String(raw.trialActivityId) : '';
     if (!aid && raw.mSchema) {
       var mm = String(raw.mSchema).match(/[?&]activityId=(\d+)/);
       if (mm) aid = mm[1];
     }
-    if (!aid) continue;
-    var price = toNumber(raw.jdPrice, 0);
-    if (cfg.minPrice > 0 && price < cfg.minPrice) continue;
-    if (cfg.maxPrice > 0 && price > cfg.maxPrice) continue;
+    if (!aid) { reject(title, price, '缺少activityId'); continue; }
+    if (cfg.minPrice > 0 && price < cfg.minPrice) { reject(title, price, '价格¥' + price + '<下限¥' + cfg.minPrice); continue; }
+    if (cfg.maxPrice > 0 && price > cfg.maxPrice) { reject(title, price, '价格¥' + price + '>上限¥' + cfg.maxPrice); continue; }
     var supply = toNumber(raw.supplyNum, NaN);
     var applicants = toNumber(raw.applyNum, NaN);
     var rate = winRate(supply, applicants);
-    if (cfg.minWinRate > 0 && rate !== null && rate < cfg.minWinRate) continue;
-    if (cfg.maxApplicantsPerQuota > 0 && isFinite(supply) && supply > 0 && isFinite(applicants) && (applicants / supply) > cfg.maxApplicantsPerQuota) continue;
+    if (cfg.minWinRate > 0 && rate !== null && rate < cfg.minWinRate) { reject(title, price, '中签率' + formatRate(rate) + '<下限' + formatRate(cfg.minWinRate)); continue; }
+    if (cfg.maxApplicantsPerQuota > 0 && isFinite(supply) && supply > 0 && isFinite(applicants) && (applicants / supply) > cfg.maxApplicantsPerQuota) { reject(title, price, '人/名额比超限'); continue; }
     var tp = toNumber(raw.ysasTrialPrice !== null && raw.ysasTrialPrice !== undefined ? raw.ysasTrialPrice : raw.trialPrice, 0.01);
-    if (tp > 0.01 && !cfg.acceptPaid) continue;
+    if (tp > 0.01 && !cfg.acceptPaid) { reject(title, price, '需付试用价¥' + tp); continue; }
     var cat = classify(title);
     var prIdx = cfg.priority.indexOf(cat);
     if (prIdx < 0) prIdx = cfg.priority.length;
@@ -424,7 +440,7 @@ function buildCandidates(feedList, cfg, nowMs) {
       return t && (t.tabKey === 'Joined_member' || /已入会/.test(String(t.labelText || '')));
     });
     if (req === 11 && !isJoinedMember && !cfg.acceptMember && !cfg.acceptAllRequirements) {
-      $.log('ℹ️ [前置过滤-需店铺会员] ' + shortTitle(title) + ' ¥' + price);
+      reject(title, price, '需店铺会员(未入会)');
       continue;
     }
     var amber = (req === 2 || req === 7);
@@ -593,9 +609,27 @@ async function run() {
     return;
   }
 
-  var allCands = buildCandidates(feed, cfg, Date.now());
+  var rejected = [];
+  var allCands = buildCandidates(feed, cfg, Date.now(), rejected);
   var cands = allCands.filter(function (c) { return !state.appliedIds[c.aid]; });
-  var ledgerSkipped = allCands.length - cands.length;
+  var ledgerSkippedList = allCands.filter(function (c) { return !!state.appliedIds[c.aid]; });
+  var ledgerSkipped = ledgerSkippedList.length;
+
+  // 输出完整初筛结果日志（原始数量、通过候选及打分、台账跳过与初筛淘汰明细）
+  $.log('📦 列表初筛: 原始 ' + feed.length + ' 条｜初筛通过 ' + allCands.length + ' 条｜待申请 ' + cands.length + ' 条｜台账跳过 ' + ledgerSkipped + ' 条｜初筛淘汰 ' + rejected.length + ' 条');
+  if (allCands.length) {
+    $.log('🎯 初筛通过候选 (' + allCands.length + ' 条，按优先级排序):\n' + allCands.map(function (c, idx) {
+      var ledgerRec = state.appliedIds[c.aid];
+      var statusText = ledgerRec ? ('台账已跳过:' + (ledgerRec.result || 'applied')) : '待评估';
+      var quotaText = (isFinite(c.supply) ? c.supply : '?') + '份/' + (isFinite(c.applicants) ? c.applicants : '?') + '人(' + formatRate(c.rate) + ')';
+      return '  ' + (idx + 1) + '. [' + c.cat + '] ' + shortTitle(c.title) + ' | ¥' + c.price + ' | ' + quotaText + ' | 分:' + c.score + ' | ' + formatReq(c.req, c.isJoinedMember) + ' | ' + statusText;
+    }).join('\n'));
+  }
+  if (rejected.length) {
+    $.log('🚫 初筛淘汰明细 (' + rejected.length + ' 条):\n' + rejected.map(function (r) {
+      return '  - ' + r.title + ' (¥' + r.price + ') -> ' + r.reason;
+    }).join('\n'));
+  }
 
   // 页面加载与额度接口之间短暂随机停顿
   await $.wait(randInt(1000, 2000));
@@ -679,8 +713,10 @@ async function run() {
       if (e && e.isRisk) {
         hitRisk = true;
         stopped = '详情接口触发风控: ' + (e.message || e);
+        $.log('🛡️ [详情风控] ' + shortTitle(c.title) + ' -> ' + stopped);
         break;
       }
+      $.log('⏭️ [详情请求失败] ' + shortTitle(c.title) + ' -> ' + (e.message || e));
       skipped.push(shortTitle(c.title) + '：详情请求失败');
       continue;
     }
@@ -690,14 +726,21 @@ async function run() {
       if (isRiskMessage(dMsg)) {
         hitRisk = true;
         stopped = '详情接口风控拦截: ' + dMsg;
+        $.log('🛡️ [详情风控] ' + shortTitle(c.title) + ' -> ' + dMsg);
         break;
       }
+      $.log('⏭️ [详情异常] ' + shortTitle(c.title) + ' -> code=' + (dj && dj.code) + ', msg=' + dMsg);
       skipped.push(shortTitle(c.title) + '：' + dMsg.slice(0, 30));
       continue;
     }
     var d = dj && dj.data ? dj.data : null;
     var reason = checkDetail(c, d, cfg);
-    if (reason) { skipped.push(shortTitle(c.title) + '：' + reason); continue; }
+    if (reason) {
+      $.log('⏭️ [详情未通过] ' + shortTitle(c.title) + ' (¥' + c.price + ') -> ' + reason);
+      skipped.push(shortTitle(c.title) + '：' + reason);
+      continue;
+    }
+    $.log('🔍 [详情通过] ' + shortTitle(c.title) + ' (¥' + c.price + ', 运费¥' + toNumber(d && d.freight, 0) + ', ' + formatReq(toNumber(d && d.trialRequirement, c.req), c.isJoinedMember) + ')');
 
     if (!cfg.autoApply) {
       matched.push(c);
@@ -735,14 +778,16 @@ async function run() {
       $.log('✅ [jd-shiyong] 申请成功: ' + c.title + ' (' + c.aid + ')');
     } else if (/已申请|已参与|重复申请/.test(msg)) {
       state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: Date.now(), price: c.price, result: 'already' };
+      $.log('⏭️ [已申请过] ' + shortTitle(c.title) + ' -> ' + msg);
       skipped.push(shortTitle(c.title) + '：已申请过');
       saveState(state);
     } else if ((aj && String(aj.code) === '-120') || /不是会员|只限会员|注册会员/.test(msg)) {
       state.appliedIds[c.aid] = { title: shortTitle(c.title), sku: c.sku, at: Date.now(), price: c.price, result: 'need_member' };
+      $.log('⏭️ [需店铺会员] ' + shortTitle(c.title) + ' -> code=' + (aj && aj.code) + ', ' + msg);
       skipped.push(shortTitle(c.title) + '：需店铺会员（已记入跳过台账）');
       saveState(state);
     } else {
-      $.log('⚠️ [jd-shiyong] apply failed: ' + text.slice(0, 200));
+      $.log('❌ [申请未成功] ' + shortTitle(c.title) + ' -> code=' + (aj && aj.code) + ', msg=' + (msg || '无') + ' | 响应: ' + text.slice(0, 200));
       if (/次数|额度|上限/.test(msg)) {
         state.quotaExhaustedDate = today;
         stopped = '今日额度已用完: ' + msg;
@@ -763,6 +808,14 @@ async function run() {
       }
       skipped.push(shortTitle(c.title) + '：' + (msg || '申请失败'));
     }
+  }
+
+  // 输出本轮因达到上限或提前停止而尚未评估的剩余候选
+  if (i < cands.length) {
+    var pendingRest = cands.slice(i);
+    $.log('🕒 本轮暂未处理候选 (' + pendingRest.length + ' 条，留待下次定时):\n' + pendingRest.map(function (c, idx) {
+      return '  ' + (idx + 1) + '. [' + c.cat + '] ' + shortTitle(c.title) + ' (¥' + c.price + ', ' + formatReq(c.req, c.isJoinedMember) + ')';
+    }).join('\n'));
   }
 
   if (hitRisk) {
