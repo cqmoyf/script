@@ -55,10 +55,18 @@ const VERSION = '2.1.0';
 const TRIAL_PAGE_URL = 'https://prodev.m.jd.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm/index.html?activityId=503763043';
 const DEFAULT_UA = 'jdapp;iPhone;13.6.1;;;M/5.0;appBuild/169610;jdSupportDarkMode/0;ef/1;Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1;';
 const DEFAULT_CONFIG = {
-  // 任意一个命中标题即通过（不区分大小写）。关键词为空时脚本不发任何申请。
-  keywords: ['酒', '茶', '香水', '手机', '耳机', '充电', '平板', '键盘', '鼠标', '显示器', '咖啡机', '剃须刀', '牙刷', '插排', '特曲', '五粮液', '茅台'],
-  // 命中任一即剔除
-  excludes: ['酒柜', '酒杯', '酒具', '醒酒器', '酒糟'],
+  // 白名单关键词（留空 [] 即黑名单模式：放行全部商品，仅排除命中 excludes 的商品；若填写则仅放行命中白名单的商品）
+  keywords: [],
+  // 黑名单排除词（命中任一即剔除，不区分大小写）
+  excludes: [
+    '酒柜', '酒杯', '酒具', '醒酒器', '酒糟',
+    '幼儿园', '教程', '英语', '辅导', '培训', '孩子', '小学',
+    '成人用品', '套套', '情趣', '自慰', '阳具', '飞机杯', '男士用品', '女士用品',
+    '内衣', '高潮', '避孕', '乳腺', '肛塞', '肛门', '宝宝', '芭比', '娃娃',
+    '男用', '女用', '神油', '足力健', '老年', '老人', '宠物', '饲料',
+    '丝袜', '黑丝', '磨脚', '脚皮', '除臭', '性感', '内裤', '跳蛋',
+    '安全套', '龟头', '阴道', '阴部', '手机卡', '电话卡', '流量卡', '习题', '试卷'
+  ],
   // 价格带（京东价 jdPrice，元）；0 表示不限制
   minPrice: 100,
   maxPrice: 0,
@@ -401,16 +409,19 @@ function buildCandidates(feedList, cfg, nowMs, rejectedOut) {
     var price = toNumber(raw.jdPrice, 0);
     if (!title) { reject('无标题', price, '标题为空'); continue; }
     var low = title.toLowerCase();
-    var hits = 0, hit = false;
-    for (var k = 0; k < cfg.keywords.length; k++) {
-      if (low.indexOf(cfg.keywords[k].toLowerCase()) >= 0) { hit = true; hits++; }
+    var hits = 0;
+    if (cfg.keywords.length > 0) {
+      var hit = false;
+      for (var k = 0; k < cfg.keywords.length; k++) {
+        if (low.indexOf(cfg.keywords[k].toLowerCase()) >= 0) { hit = true; hits++; }
+      }
+      if (!hit) { reject(title, price, '未命中白名单关键词'); continue; }
     }
-    if (!hit) { reject(title, price, '未命中关键词'); continue; }
     var excludedWord = '';
     for (var e = 0; e < cfg.excludes.length; e++) {
       if (cfg.excludes[e] && low.indexOf(cfg.excludes[e].toLowerCase()) >= 0) { excludedWord = cfg.excludes[e]; break; }
     }
-    if (excludedWord) { reject(title, price, '命中排除词[' + excludedWord + ']'); continue; }
+    if (excludedWord) { reject(title, price, '命中黑名单[' + excludedWord + ']'); continue; }
     if (Number(raw.activityStatus) !== 1) { reject(title, price, '活动非进行中(status=' + raw.activityStatus + ')'); continue; }
     if (raw.applyState !== null && raw.applyState !== undefined && Number(raw.applyState) !== 0) { reject(title, price, '服务端已申请(applyState=' + raw.applyState + ')'); continue; }
     if (raw.skuHasStock === false || raw.skuHasStock === '0' || raw.skuHasStock === 0) { reject(title, price, '无库存'); continue; }
@@ -554,11 +565,6 @@ async function run() {
     return;
   }
 
-  if (!cfg.keywords.length) {
-    pushNotify('京东试用', '配置缺失', '请设置 keywords（关键词必填）；只读检查也需关键词。');
-    saveState(state);
-    return;
-  }
   var cookie = loadStoredCookie(cfg);
   if (!cookie) {
     pushNotify('京东试用', '没有 Cookie', '请把本文件配置为 rewrite script-request-header 并在京东 App 打开试用页刷新，或手动写入 $prefs jd_shiyong_cookie。');
@@ -615,8 +621,9 @@ async function run() {
   var ledgerSkippedList = allCands.filter(function (c) { return !!state.appliedIds[c.aid]; });
   var ledgerSkipped = ledgerSkippedList.length;
 
-  // 输出完整初筛结果日志（原始数量、通过候选及打分、台账跳过与初筛淘汰明细）
-  $.log('📦 列表初筛: 原始 ' + feed.length + ' 条｜初筛通过 ' + allCands.length + ' 条｜待申请 ' + cands.length + ' 条｜台账跳过 ' + ledgerSkipped + ' 条｜初筛淘汰 ' + rejected.length + ' 条');
+  // 输出完整初筛结果日志（筛选模式、原始数量、通过候选及打分、台账跳过与初筛淘汰明细）
+  var filterModeText = cfg.keywords.length > 0 ? ('白名单(' + cfg.keywords.length + '词)+黑名单(' + cfg.excludes.length + '词)') : ('黑名单(' + cfg.excludes.length + '词)');
+  $.log('📦 列表初筛 [' + filterModeText + ']: 原始 ' + feed.length + ' 条｜初筛通过 ' + allCands.length + ' 条｜待申请 ' + cands.length + ' 条｜台账跳过 ' + ledgerSkipped + ' 条｜初筛淘汰 ' + rejected.length + ' 条');
   if (allCands.length) {
     $.log('🎯 初筛通过候选 (' + allCands.length + ' 条，按优先级排序):\n' + allCands.map(function (c, idx) {
       var ledgerRec = state.appliedIds[c.aid];
