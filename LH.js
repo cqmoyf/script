@@ -67,8 +67,11 @@ const userCookie = $.toObj($.isNode() ? process.env[ckName] : $.getdata(ckName))
 // 消息通知
 const notify = $.isNode() ? (() => { try { return require('./sendNotify'); } catch (e) { return null; } })() : null;
 $.notifyMsg = [];
-// 调试日志
-$.is_debug = ($.isNode() ? process.env.IS_DEDUG : $.getdata('is_debug')) || 'false';
+// 调试日志（兼容 BoxJS lhtj_is_debug 布尔/字符串及旧 is_debug）
+const _rawDebug = $.isNode()
+    ? (process.env.IS_DEBUG || process.env.IS_DEDUG)
+    : (($.getdata('lhtj_is_debug') !== null && $.getdata('lhtj_is_debug') !== undefined && $.getdata('lhtj_is_debug') !== '') ? $.getdata('lhtj_is_debug') : $.getdata('is_debug'));
+$.is_debug = String(_rawDebug || 'false').trim().toLowerCase() === 'true' ? 'true' : 'false';
 $.doFlag = { "true": "✅", "false": "⛔️" };
 
 const baseUrl = "";

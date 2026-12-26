@@ -12,8 +12,8 @@
 5、所有直接或间接使用、查看此脚本的人均应该仔细阅读本声明。
 
 配置方式：
-  1) 修改下方 DEFAULT_CONFIG 后保存（推荐）；
-  2) 或用 JSON 写入 Quantumult X 的 $prefs['jd_shiyong_config'] 覆盖同名字段；
+  1) 推荐：在 BoxJS 订阅 https://raw.githubusercontent.com/cqmoyf/script/main/cqmoyf.boxjs.json 可视化配置；
+  2) 或修改下方 DEFAULT_CONFIG / 用 JSON 写入 $prefs['jd_shiyong_config']；
   3) Cookie：把本文件同时配置为 QX rewrite 的 script-request-header 与 task_local，
      在京东 App 打开试用页刷新即可自动抓取合并到 $prefs['jd_shiyong_cookie']；
      也可手动 $prefs.setValueForKey('你的Cookie', 'jd_shiyong_cookie')。
@@ -45,7 +45,10 @@ const STATE_KEY = "jd_shiyong_state";
 // notify（Node 环境容错加载 sendNotify，QX 为 null）
 const notify = $.isNode() ? (() => { try { return require('./sendNotify'); } catch (e) { return null; } })() : null;
 $.notifyMsg = [];
-$.is_debug = ($.isNode() ? process.env.IS_DEBUG : $.getdata('is_debug')) || 'false';
+const _rawDebug = $.isNode()
+  ? process.env.IS_DEBUG
+  : (($.getdata('jd_shiyong_is_debug') !== null && $.getdata('jd_shiyong_is_debug') !== undefined && $.getdata('jd_shiyong_is_debug') !== '') ? $.getdata('jd_shiyong_is_debug') : $.getdata('is_debug'));
+$.is_debug = String(_rawDebug || 'false').trim().toLowerCase() === 'true' ? 'true' : 'false';
 $.doFlag = { "true": "✅", "false": "⛔️" };
 $.ckStatus = true;
 $.title = "";
@@ -132,6 +135,20 @@ function toNumber(v, def) {
   return (v === null || v === undefined || v === '' || !isFinite(n)) ? def : n;
 }
 
+function toBool(v, def) {
+  if (v === true || v === 1) return true;
+  if (v === false || v === 0) return false;
+  if (v === null || v === undefined) return def;
+  var s = String(v).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  return def;
+}
+
+function getBoxVal(key) {
+  try { return $.getdata(key); } catch (e) { return null; }
+}
+
 function toList(v) {
   if (Array.isArray(v)) {
     return v.filter(function (x) { return x !== null && x !== undefined && String(x).trim() !== ''; })
@@ -151,8 +168,8 @@ function loadConfig() {
   var cfg = {};
   var keys = Object.keys(DEFAULT_CONFIG);
   for (var i = 0; i < keys.length; i++) cfg[keys[i]] = DEFAULT_CONFIG[keys[i]];
-  var raw = null;
-  try { raw = $.getdata(CONFIG_KEY); } catch (e) { raw = null; }
+  // 1) 兼容旧版 JSON 整体配置（jd_shiyong_config）
+  var raw = getBoxVal(CONFIG_KEY);
   if (raw) {
     try {
       var user = JSON.parse(raw);
@@ -163,6 +180,26 @@ function loadConfig() {
       $.log('[jd-shiyong] jd_shiyong_config 解析失败，用脚本内默认配置: ' + e);
     }
   }
+  // 2) 读取 BoxJS 独立可视化设置项（优先级高于 JSON 与默认值）
+  var boxListKeys = ['keywords', 'excludes', 'priority'];
+  for (var li = 0; li < boxListKeys.length; li++) {
+    var lf = boxListKeys[li];
+    var lv = getBoxVal('jd_shiyong_' + lf);
+    if (lv !== null && lv !== undefined) cfg[lf] = lv;
+  }
+  var boxNumKeys = ['minPrice', 'maxPrice', 'minWinRate', 'maxApplicantsPerQuota', 'maxPerRun', 'maxDetailChecks', 'minIntervalSec', 'riskCooldownMin'];
+  for (var ni = 0; ni < boxNumKeys.length; ni++) {
+    var nf = boxNumKeys[ni];
+    var nv = getBoxVal('jd_shiyong_' + nf);
+    if (nv !== null && nv !== undefined && String(nv).trim() !== '') cfg[nf] = nv;
+  }
+  var boxBoolKeys = ['autoApply', 'acceptPaid', 'acceptFreight', 'acceptPlus', 'acceptFollow', 'acceptMember', 'acceptAllRequirements', 'notifyOnEmpty', 'forceDirect'];
+  for (var bi = 0; bi < boxBoolKeys.length; bi++) {
+    var bf = boxBoolKeys[bi];
+    var bv = getBoxVal('jd_shiyong_' + bf);
+    if (bv !== null && bv !== undefined && String(bv).trim() !== '') cfg[bf] = bv;
+  }
+
   cfg.keywords = toList(cfg.keywords);
   cfg.excludes = toList(cfg.excludes);
   cfg.priority = toList(cfg.priority);
@@ -174,8 +211,15 @@ function loadConfig() {
   cfg.maxDetailChecks = Math.max(1, Math.round(toNumber(cfg.maxDetailChecks, 6)));
   cfg.minIntervalSec = Math.max(0, toNumber(cfg.minIntervalSec, 35));
   cfg.riskCooldownMin = Math.max(10, toNumber(cfg.riskCooldownMin, 120));
-  cfg.forceDirect = cfg.forceDirect !== false;
-  cfg.notifyOnEmpty = Boolean(cfg.notifyOnEmpty);
+  cfg.autoApply = toBool(cfg.autoApply, true);
+  cfg.acceptPaid = toBool(cfg.acceptPaid, false);
+  cfg.acceptFreight = toBool(cfg.acceptFreight, true);
+  cfg.acceptPlus = toBool(cfg.acceptPlus, true);
+  cfg.acceptFollow = toBool(cfg.acceptFollow, true);
+  cfg.acceptMember = toBool(cfg.acceptMember, false);
+  cfg.acceptAllRequirements = toBool(cfg.acceptAllRequirements, false);
+  cfg.forceDirect = toBool(cfg.forceDirect, true);
+  cfg.notifyOnEmpty = toBool(cfg.notifyOnEmpty, false);
   cfg.cookie = String(cfg.cookie || '').replace(/^cookie:\s*/i, '');
   return cfg;
 }

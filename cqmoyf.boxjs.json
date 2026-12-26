@@ -1,0 +1,206 @@
+{
+  "id": "cqmoyf.app.sub",
+  "name": "cqmoyf 自用订阅",
+  "author": "@cqmoyf",
+  "icon": "https://github.com/cqmoyf.png",
+  "repo": "https://github.com/cqmoyf/script",
+  "apps": [
+    {
+      "id": "cqmoyf.longfor",
+      "name": "龙湖",
+      "keys": [
+        "lhtj_data",
+        "lhtj_daily_state"
+      ],
+      "descs_html": [
+        "<b>会话说明：</b><code>lhtj_data</code> 保存龙湖小程序与 App 双端账号会话数据；<code>lhtj_daily_state</code> 保存当日签到与抽奖完成状态（清空该键可强制重跑今日任务）。"
+      ],
+      "settings": [
+        {
+          "id": "lhtj_is_debug",
+          "name": "调试日志",
+          "val": false,
+          "type": "boolean",
+          "desc": "开启后在日志中输出详细请求与响应调试信息（默认关闭）"
+        }
+      ],
+      "author": "@cqmoyf",
+      "repo": "https://github.com/cqmoyf/script/blob/main/LH.js",
+      "script": "https://raw.githubusercontent.com/cqmoyf/script/main/LH.js",
+      "icons": [
+        "https://raw.githubusercontent.com/MaYIHEI/pin/main/app/lhtj.png",
+        "https://raw.githubusercontent.com/MaYIHEI/pin/main/app/lhtj.png"
+      ]
+    },
+    {
+      "id": "cqmoyf.jd.shiyong",
+      "name": "京东试用",
+      "keys": [
+        "jd_shiyong_cookie",
+        "jd_shiyong_ua",
+        "jd_shiyong_state",
+        "jd_shiyong_config"
+      ],
+      "descs_html": [
+        "<b>使用说明：</b>默认采用<b>黑名单模式</b>（白名单留空时放行全部未命中黑名单的商品）。",
+        "<b>台账/冷却重置：</b>清空 <code>jd_shiyong_state</code> 可重置本地申请台账、今日次数及风控冷却期。"
+      ],
+      "settings": [
+        {
+          "id": "jd_shiyong_autoApply",
+          "name": "自动申请试用",
+          "val": true,
+          "type": "boolean",
+          "desc": "开启后自动提交申请；关闭则为只读巡检模式（仅筛选并推送）"
+        },
+        {
+          "id": "jd_shiyong_excludes",
+          "name": "黑名单关键词",
+          "val": "酒柜, 酒杯, 酒具, 醒酒器, 酒糟, 幼儿园, 教程, 英语, 辅导, 培训, 孩子, 小学, 成人用品, 套套, 情趣, 自慰, 阳具, 飞机杯, 男士用品, 女士用品, 内衣, 高潮, 避孕, 乳腺, 肛塞, 肛门, 宝宝, 芭比, 娃娃, 男用, 女用, 神油, 足力健, 老年, 老人, 宠物, 饲料, 丝袜, 黑丝, 磨脚, 脚皮, 除臭, 性感, 内裤, 跳蛋, 安全套, 龟头, 阴道, 阴部, 手机卡, 电话卡, 流量卡, 习题, 试卷",
+          "type": "textarea",
+          "autoGrow": true,
+          "rows": 4,
+          "placeholder": "以逗号或换行分隔，命中任一词即剔除",
+          "desc": "命中任一词即剔除（不区分大小写，支持英文逗号、中文逗号或换行分隔）"
+        },
+        {
+          "id": "jd_shiyong_keywords",
+          "name": "白名单关键词（留空=黑名单模式）",
+          "val": "",
+          "type": "textarea",
+          "autoGrow": true,
+          "rows": 2,
+          "placeholder": "留空即黑名单模式；填写后仅放行命中这些关键词的商品",
+          "desc": "留空为黑名单模式；若填入关键词（逗号或换行分隔），则仅申请命中的商品"
+        },
+        {
+          "id": "jd_shiyong_priority",
+          "name": "品类优先级",
+          "val": "酒, 茶, 香水, 数码, 电器",
+          "type": "text",
+          "placeholder": "酒, 茶, 香水, 数码, 电器",
+          "desc": "靠前品类优先申请，其余商品归入「其他」排在后面"
+        },
+        {
+          "id": "jd_shiyong_minPrice",
+          "name": "最低价格（元）",
+          "val": 100,
+          "type": "number",
+          "desc": "京东价低于该值自动跳过；填 0 表示不限制"
+        },
+        {
+          "id": "jd_shiyong_maxPrice",
+          "name": "最高价格（元）",
+          "val": 0,
+          "type": "number",
+          "desc": "京东价高于该值自动跳过；填 0 表示不限制"
+        },
+        {
+          "id": "jd_shiyong_minWinRate",
+          "name": "最低中签率",
+          "val": 0,
+          "type": "number",
+          "desc": "小数形式（如 0.01 代表 1%）；填 0 表示不限制"
+        },
+        {
+          "id": "jd_shiyong_maxPerRun",
+          "name": "每轮最多申请笔数",
+          "val": 1,
+          "type": "number",
+          "desc": "单次任务最多提交几笔（范围 1~5，默认 1 防止圈X超时）"
+        },
+        {
+          "id": "jd_shiyong_maxDetailChecks",
+          "name": "每轮最多查详情数",
+          "val": 6,
+          "type": "number",
+          "desc": "单次任务最多请求几次商品详情接口"
+        },
+        {
+          "id": "jd_shiyong_minIntervalSec",
+          "name": "申请最短间隔（秒）",
+          "val": 35,
+          "type": "number",
+          "desc": "两次提交申请之间至少间隔的秒数（防频率风控）"
+        },
+        {
+          "id": "jd_shiyong_riskCooldownMin",
+          "name": "风控冷却时长（分钟）",
+          "val": 120,
+          "type": "number",
+          "desc": "触发验证或风控拦截后自动静默冷却的分钟数"
+        },
+        {
+          "id": "jd_shiyong_acceptMember",
+          "name": "接受未入会店铺会员商品",
+          "val": false,
+          "type": "boolean",
+          "desc": "关闭时：已入会店铺仍放行，未入会则前置过滤；开启后均尝试申请"
+        },
+        {
+          "id": "jd_shiyong_acceptFreight",
+          "name": "接受可能需运费商品",
+          "val": true,
+          "type": "boolean",
+          "desc": "部分试用中选领取时需自付运费（通常约 6 元）"
+        },
+        {
+          "id": "jd_shiyong_acceptPlus",
+          "name": "接受 PLUS 专享",
+          "val": true,
+          "type": "boolean",
+          "desc": "允许申请 PLUS 会员专享试用商品"
+        },
+        {
+          "id": "jd_shiyong_acceptFollow",
+          "name": "接受需关注店铺",
+          "val": true,
+          "type": "boolean",
+          "desc": "允许申请需关注店铺的试用商品"
+        },
+        {
+          "id": "jd_shiyong_acceptPaid",
+          "name": "接受付费试用",
+          "val": false,
+          "type": "boolean",
+          "desc": "是否接受试用价大于 0.01 元的商品（默认关闭）"
+        },
+        {
+          "id": "jd_shiyong_acceptAllRequirements",
+          "name": "接受助力/享值/种草等条件",
+          "val": false,
+          "type": "boolean",
+          "desc": "开启后不再过滤红档门槛条件（默认关闭）"
+        },
+        {
+          "id": "jd_shiyong_notifyOnEmpty",
+          "name": "无结果也推送通知",
+          "val": false,
+          "type": "boolean",
+          "desc": "关闭时无新申请仅写日志静默结束，减少弹窗打扰"
+        },
+        {
+          "id": "jd_shiyong_forceDirect",
+          "name": "圈X 请求强制直连 DIRECT",
+          "val": true,
+          "type": "boolean",
+          "desc": "在 $task.fetch 请求层指定 policy: DIRECT，防止代理出口触发风控"
+        },
+        {
+          "id": "jd_shiyong_is_debug",
+          "name": "调试日志",
+          "val": false,
+          "type": "boolean",
+          "desc": "开启后在日志中输出详细调试信息（默认关闭）"
+        }
+      ],
+      "author": "@cqmoyf",
+      "repo": "https://github.com/cqmoyf/script/blob/main/jd-shiyong.js",
+      "script": "https://raw.githubusercontent.com/cqmoyf/script/main/jd-shiyong.js",
+      "icons": [
+        "https://raw.githubusercontent.com/Orz-3/mini/master/Alpha/jd.png",
+        "https://raw.githubusercontent.com/Orz-3/mini/master/Color/jd.png"
+      ]
+    }
+  ]
+}
