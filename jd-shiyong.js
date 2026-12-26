@@ -54,8 +54,9 @@ $.ckStatus = true;
 $.title = "";
 $.avatar = "";
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const TRIAL_PAGE_URL = 'https://prodev.m.jd.com/mall/active/3C751WNneAUaZ8Lw8xYN7cbSE8gm/index.html?activityId=503763043';
+const MY_TRIAL_RECORD_URL = 'https://pro.m.jd.com/mall/active/4BiNPa95F4Kynuuu1yLj8GtWMLqi/index.html';
 const DEFAULT_UA = 'jdapp;iPhone;13.6.1;;;M/5.0;appBuild/169610;jdSupportDarkMode/0;ef/1;Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1;';
 const DEFAULT_CONFIG = {
   // 白名单关键词（留空 [] 即黑名单模式：放行全部商品，仅排除命中 excludes 的商品；若填写则仅放行命中白名单的商品）
@@ -105,6 +106,10 @@ const DEFAULT_CONFIG = {
   acceptMember: false,
   // 接受红档条件（需助力/享值/种草等，默认不接受）
   acceptAllRequirements: false,
+  // 是否同步「申请中」列表并在开奖变动时推送提醒（免 h5st，通过我的试用记录页 SSR 实现）
+  trackApplying: true,
+  // 同步「申请中」列表的最短间隔（分钟），默认 120 分钟（0 表示每次运行都同步）
+  trackIntervalMin: 120,
   // 可选：手动填 Cookie（一般用 rewrite 自动抓）
   cookie: ''
 };
@@ -187,13 +192,13 @@ function loadConfig() {
     var lv = getBoxVal('jd_shiyong_' + lf);
     if (lv !== null && lv !== undefined) cfg[lf] = lv;
   }
-  var boxNumKeys = ['minPrice', 'maxPrice', 'minWinRate', 'maxApplicantsPerQuota', 'maxPerRun', 'maxDetailChecks', 'minIntervalSec', 'riskCooldownMin'];
+  var boxNumKeys = ['minPrice', 'maxPrice', 'minWinRate', 'maxApplicantsPerQuota', 'maxPerRun', 'maxDetailChecks', 'minIntervalSec', 'riskCooldownMin', 'trackIntervalMin'];
   for (var ni = 0; ni < boxNumKeys.length; ni++) {
     var nf = boxNumKeys[ni];
     var nv = getBoxVal('jd_shiyong_' + nf);
     if (nv !== null && nv !== undefined && String(nv).trim() !== '') cfg[nf] = nv;
   }
-  var boxBoolKeys = ['autoApply', 'acceptPaid', 'acceptFreight', 'acceptPlus', 'acceptFollow', 'acceptMember', 'acceptAllRequirements', 'notifyOnEmpty', 'forceDirect'];
+  var boxBoolKeys = ['autoApply', 'acceptPaid', 'acceptFreight', 'acceptPlus', 'acceptFollow', 'acceptMember', 'acceptAllRequirements', 'notifyOnEmpty', 'forceDirect', 'trackApplying'];
   for (var bi = 0; bi < boxBoolKeys.length; bi++) {
     var bf = boxBoolKeys[bi];
     var bv = getBoxVal('jd_shiyong_' + bf);
@@ -211,6 +216,7 @@ function loadConfig() {
   cfg.maxDetailChecks = Math.max(1, Math.round(toNumber(cfg.maxDetailChecks, 6)));
   cfg.minIntervalSec = Math.max(0, toNumber(cfg.minIntervalSec, 35));
   cfg.riskCooldownMin = Math.max(10, toNumber(cfg.riskCooldownMin, 120));
+  cfg.trackIntervalMin = Math.max(0, Math.round(toNumber(cfg.trackIntervalMin, 120)));
   cfg.autoApply = toBool(cfg.autoApply, true);
   cfg.acceptPaid = toBool(cfg.acceptPaid, false);
   cfg.acceptFreight = toBool(cfg.acceptFreight, true);
@@ -220,6 +226,7 @@ function loadConfig() {
   cfg.acceptAllRequirements = toBool(cfg.acceptAllRequirements, false);
   cfg.forceDirect = toBool(cfg.forceDirect, true);
   cfg.notifyOnEmpty = toBool(cfg.notifyOnEmpty, false);
+  cfg.trackApplying = toBool(cfg.trackApplying, true);
   cfg.cookie = String(cfg.cookie || '').replace(/^cookie:\s*/i, '');
   return cfg;
 }
@@ -548,12 +555,202 @@ function loadState() {
   if (!s || typeof s !== 'object') s = {};
   if (!s.appliedIds || typeof s.appliedIds !== 'object') s.appliedIds = {};
   if (!Array.isArray(s.history)) s.history = [];
+  if (!s.pendingTrials || typeof s.pendingTrials !== 'object') s.pendingTrials = {};
+  s.pendingSyncedAt = toNumber(s.pendingSyncedAt, 0);
+  s.pendingInitialized = Boolean(s.pendingInitialized);
   s.appliedToday = toNumber(s.appliedToday, 0);
   s.lastApplyAt = toNumber(s.lastApplyAt, 0);
   s.cooldownUntil = toNumber(s.cooldownUntil, 0);
   s.quotaExhaustedDate = String(s.quotaExhaustedDate || '');
   s.exhaustedNotifiedDate = String(s.exhaustedNotifiedDate || '');
   return s;
+}
+
+function formatLeftTime(ms) {
+  var n = toNumber(ms, 0);
+  if (n <= 0) return '结果即将揭晓';
+  var d = Math.floor(n / 86400000);
+  var h = Math.floor((n % 86400000) / 3600000);
+  var m = Math.floor((n % 3600000) / 60000);
+  return (d > 0 ? (d + '天') : '') + h + '小时' + m + '分';
+}
+
+function formatApplyDate(v) {
+  if (!v) return '';
+  var ts = Number(v);
+  if (isFinite(ts) && ts > 1000000000) return dateKey(ts);
+  return String(v).slice(0, 10);
+}
+
+function findMyTrialRecordProvider(reactData) {
+  if (!reactData || typeof reactData !== 'object') return null;
+  var flrs = reactData.activityData && Array.isArray(reactData.activityData.floorList) ? reactData.activityData.floorList : [];
+  for (var i = 0; i < flrs.length; i++) {
+    var f = flrs[i];
+    if (f && (String(f.styleId) === '00039045' || String(f.moduleId) === '113585137') && f.providerData) {
+      return f.providerData;
+    }
+  }
+  for (var j = 0; j < flrs.length; j++) {
+    var pd = flrs[j] && flrs[j].providerData;
+    if (pd && pd.data && Array.isArray(pd.data.list)) {
+      var list = pd.data.list;
+      if (!list.length || (list[0] && (list[0].actId !== undefined || list[0].trialName !== undefined))) {
+        return pd;
+      }
+    }
+  }
+  return null;
+}
+
+function isTrackDue(cfg, state, nowMs) {
+  if (!cfg.trackApplying) return false;
+  if (cfg.trackIntervalMin <= 0) return true;
+  if (!state.pendingSyncedAt) return true;
+  return (nowMs - state.pendingSyncedAt) >= cfg.trackIntervalMin * 60000;
+}
+
+// 同步「申请中」列表（SSR，免 h5st）并检测刚刚结束/开奖的商品
+async function syncPendingAndCheckLottery(cfg, state, runtime, newlyApplied) {
+  var now = Date.now();
+  if (!cfg.trackApplying) return { skipped: true };
+  if (!isTrackDue(cfg, state, now)) {
+    var leftMin = Math.ceil((cfg.trackIntervalMin * 60000 - (now - state.pendingSyncedAt)) / 60000);
+    $.log('⏳ 「申请中」同步未到间隔（约 ' + leftMin + ' 分钟后再查），本次跳过');
+    return { skipped: true };
+  }
+
+  // 与前序请求拉开 1~2 秒间隔
+  await $.wait(randInt(1000, 2000));
+
+  var html;
+  try {
+    html = await fetchText(MY_TRIAL_RECORD_URL, {
+      forceDirect: cfg.forceDirect,
+      headers: {
+        'User-Agent': runtime.ua,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+        'Cookie': runtime.cookie
+      }
+    });
+  } catch (e) {
+    if (e && e.isRisk) {
+      state.cooldownUntil = Date.now() + cfg.riskCooldownMin * 60000;
+      saveState(state);
+      $.log('🛡️ 「我的试用记录」页面触发风控: ' + (e.message || e) + '（已熔断冷却）');
+      return { hitRisk: true };
+    }
+    $.log('⚠️ 「我的试用记录」页面获取失败（不影响原快照）: ' + (e.message || e));
+    return { error: true };
+  }
+
+  var reactData = extractReactData(html);
+  var provider = findMyTrialRecordProvider(reactData);
+  if (!provider) {
+    $.log('⚠️ 「我的试用记录」未解析到 00039045 楼层数据（不影响原快照）');
+    return { error: true };
+  }
+  if (String(provider.code) === '-600' || /请先登|未登录/.test(String(provider.message || ''))) {
+    $.log('⚠️ 「我的试用记录」提示未登录，跳过开奖对比（不影响原快照）');
+    return { loginExpired: true };
+  }
+  var ok = provider.success === true || String(provider.code) === '0';
+  var list = provider.data && Array.isArray(provider.data.list) ? provider.data.list : null;
+  if (!ok || !list) {
+    $.log('⚠️ 「我的试用记录」返回异常 code=' + provider.code + ', msg=' + (provider.message || '无') + '（不影响原快照）');
+    return { error: true };
+  }
+
+  var nextMap = {};
+  var displayLines = [];
+  var syncedNewToLedger = 0;
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i] || {};
+    var aid = item.actId !== undefined && item.actId !== null ? String(item.actId) :
+      (item.trialActivityId !== undefined && item.trialActivityId !== null ? String(item.trialActivityId) : '');
+    if (!aid) continue;
+    var title = shortTitle(item.trialName || item.skuTitle || item.wareName || ('活动' + aid));
+    var sku = String(item.skuId || item.sku || '');
+    var leftTime = toNumber(item.leftTime, 0);
+    var applyTime = formatApplyDate(item.applyTime);
+    nextMap[aid] = { title: title, sku: sku, applyTime: applyTime, leftTime: leftTime, seenAt: now };
+    displayLines.push('  ' + (displayLines.length + 1) + '. ' + title + (applyTime ? (' | 申请:' + applyTime) : '') + ' | ' + formatLeftTime(leftTime));
+    if (!state.appliedIds[aid]) {
+      state.appliedIds[aid] = { title: title, sku: sku, at: now, price: toNumber(item.jdPrice || item.orderAmount, 0), result: 'applying_sync' };
+      syncedNewToLedger++;
+    }
+  }
+
+  // 将本轮刚刚提交成功、服务端可能略有延迟的新商品也纳入当前基线
+  if (Array.isArray(newlyApplied)) {
+    for (var n = 0; n < newlyApplied.length; n++) {
+      var na = newlyApplied[n];
+      if (na && na.aid && !nextMap[na.aid]) {
+        nextMap[na.aid] = { title: shortTitle(na.title), sku: na.sku || '', applyTime: dateKey(now), leftTime: 0, seenAt: now };
+      }
+    }
+  }
+
+  $.log('📋 「申请中」同步完成: 当前 ' + Object.keys(nextMap).length + ' 个' + (syncedNewToLedger ? ('（补录台账 ' + syncedNewToLedger + ' 个）') : '') +
+    (displayLines.length ? ('\n' + displayLines.join('\n')) : '（暂无等待开奖商品）'));
+
+  var opened = [];
+  if (state.pendingInitialized && state.pendingTrials) {
+    var prevIds = Object.keys(state.pendingTrials);
+    for (var p = 0; p < prevIds.length; p++) {
+      var prevAid = prevIds[p];
+      if (!nextMap[prevAid]) {
+        opened.push({ aid: prevAid, info: state.pendingTrials[prevAid] || {} });
+      }
+    }
+  } else {
+    $.log('ℹ️ 首次建立「申请中」基线快照（共 ' + Object.keys(nextMap).length + ' 个），后续开奖变动将自动提醒');
+  }
+
+  var notifyLines = [];
+  if (opened.length) {
+    $.log('🎉 检测到 ' + opened.length + ' 个商品已结束「申请中」（已开奖）:');
+    for (var k = 0; k < opened.length; k++) {
+      var o = opened[k];
+      var oTitle = o.info.title || ('活动' + o.aid);
+      var detailHint = '';
+      // 最多复核前 5 个已开奖商品的 try_detail，记录状态字段便于后续精准识别中选
+      if (k < 5) {
+        await $.wait(randInt(1000, 1800));
+        try {
+          var dj = await apiPost('try_detail', { activityId: safeActivityIdValue(o.aid) }, 'newtry', runtime);
+          if (isApiOk(dj) && dj.data) {
+            var dd = dj.data;
+            $.log('  🔎 [开奖复核] ' + oTitle + ' (' + o.aid + ') -> activityStatus=' + dd.activityStatus +
+              ', applyState=' + dd.applyState + ', trialProcess=' + dd.trialProcess +
+              (dd.applyStateDesc ? (', desc=' + dd.applyStateDesc) : ''));
+            if (dd.applyStateDesc) detailHint = '（' + dd.applyStateDesc + '）';
+          } else {
+            $.log('  🔎 [开奖复核] ' + oTitle + ' (' + o.aid + ') -> code=' + (dj && dj.code) + ', msg=' + (dj && (dj.message || dj.msg) || '无'));
+          }
+        } catch (de) {
+          $.log('  ⚠️ [开奖复核失败] ' + oTitle + ' -> ' + (de.message || de));
+          if (de && de.isRisk) {
+            state.cooldownUntil = Date.now() + cfg.riskCooldownMin * 60000;
+            break;
+          }
+        }
+      }
+      notifyLines.push((k + 1) + '. ' + oTitle + detailHint);
+    }
+    pushNotify(
+      '京东试用',
+      '开奖变动提醒（' + opened.length + ' 个）',
+      '以下商品已结束等待开奖，请打开京东「我的试用」查看是否中选并及时领取：\n' + notifyLines.join('\n')
+    );
+  }
+
+  state.pendingTrials = nextMap;
+  state.pendingSyncedAt = Date.now();
+  state.pendingInitialized = true;
+  saveState(state);
+  return { synced: true, pendingCount: Object.keys(nextMap).length, openedCount: opened.length };
 }
 
 function saveState(s) {
@@ -591,14 +788,23 @@ async function run() {
   }
 
   // ===== 前置 0 请求智能跳过（参照 LH.js，避免达上限或风控期重复打点）=====
-  if (cfg.autoApply && (state.appliedToday >= 5 || state.quotaExhaustedDate === today)) {
-    $.log('✅ 今日(' + today + ')试用额度已用完或达本地上限(' + state.appliedToday + '/5)，前置 0 请求自动跳过');
-    saveState(state);
-    return;
-  }
   if (cfg.autoApply && state.cooldownUntil && now < state.cooldownUntil) {
     var leftMin = Math.ceil((state.cooldownUntil - now) / 60000);
     $.log('🛡️ 处于风控冷却熔断期，剩余约 ' + leftMin + ' 分钟，0 请求自动跳过');
+    saveState(state);
+    return;
+  }
+  if (cfg.autoApply && (state.appliedToday >= 5 || state.quotaExhaustedDate === today)) {
+    if (isTrackDue(cfg, state, now)) {
+      var ckOnlyTrack = loadStoredCookie(cfg);
+      if (ckOnlyTrack) {
+        $.log('✅ 今日(' + today + ')申请额度已满(' + state.appliedToday + '/5)，跳过申请，仅检查「申请中」开奖变动...');
+        await $.wait(randInt(2, 6) * 1000);
+        await syncPendingAndCheckLottery(cfg, state, { cookie: ckOnlyTrack, ua: loadStoredUA(), forceDirect: cfg.forceDirect }, []);
+        return;
+      }
+    }
+    $.log('✅ 今日(' + today + ')试用额度已用完或达本地上限(' + state.appliedToday + '/5)，前置 0 请求自动跳过');
     saveState(state);
     return;
   }
@@ -713,6 +919,7 @@ async function run() {
       $.log('ℹ️ 今日额度已用完（remainingNum=0），静默跳过');
     }
     saveState(state);
+    await syncPendingAndCheckLottery(cfg, state, runtime, []);
     return;
   }
 
@@ -725,6 +932,7 @@ async function run() {
       $.log('ℹ️ 本轮无符合条件商品（静默）：' + emptyMsg);
     }
     saveState(state);
+    await syncPendingAndCheckLottery(cfg, state, runtime, []);
     return;
   }
 
@@ -906,6 +1114,11 @@ async function run() {
     pushNotify('京东试用', cfg.autoApply ? (applied.length ? '申请成功 ' + applied.length + ' 笔' : (hitRisk ? '触发风控冷却' : '任务停止')) : '只读巡检', lines.join('\n'));
   } else {
     $.log('ℹ️ 本轮执行摘要（静默）：\n' + lines.join('\n'));
+  }
+
+  // 本轮未触发风控且未登录失效时，按间隔同步「申请中」并检测开奖变动
+  if (!hitRisk && !/登录/.test(stopped)) {
+    await syncPendingAndCheckLottery(cfg, state, runtime, applied);
   }
 }
 
