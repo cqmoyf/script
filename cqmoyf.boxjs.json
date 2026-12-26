@@ -152,6 +152,20 @@
           "desc": "关闭时：已入会店铺仍放行，未入会则前置过滤；开启后均尝试申请"
         },
         {
+          "id": "jd_shiyong_notifyHighValueMember",
+          "name": "高价值未入会商品提醒",
+          "val": true,
+          "type": "boolean",
+          "desc": "遇到高价值但需店铺会员的商品时推送提醒并附开卡直达链接（每个活动仅提醒一次）"
+        },
+        {
+          "id": "jd_shiyong_memberNotifyMinPrice",
+          "name": "未入会提醒最低价格（元）",
+          "val": 200,
+          "type": "number",
+          "desc": "仅当未入会商品京东价达到该金额及以上时才推送提醒（默认 200 元）"
+        },
+        {
           "id": "jd_shiyong_acceptFreight",
           "name": "接受可能需运费商品",
           "val": true,

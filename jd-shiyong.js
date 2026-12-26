@@ -104,6 +104,10 @@ const DEFAULT_CONFIG = {
   acceptFollow: true,
   // 接受需注册店铺会员的试用（false 时：已入会店铺仍放行，未入会则前置跳过）
   acceptMember: false,
+  // 发现高价值未入会商品时是否推送提醒并附带直达开卡链接（每个商品仅提醒一次，手动入会后下轮可自动申请）
+  notifyHighValueMember: true,
+  // 高价值未入会商品提醒的价格下限（元，0 表示不限价格）
+  memberNotifyMinPrice: 200,
   // 接受红档条件（需助力/享值/种草等，默认不接受）
   acceptAllRequirements: false,
   // 是否同步「申请中」列表并在开奖变动时推送提醒（免 h5st，通过我的试用记录页 SSR 实现）
@@ -192,13 +196,13 @@ function loadConfig() {
     var lv = getBoxVal('jd_shiyong_' + lf);
     if (lv !== null && lv !== undefined) cfg[lf] = lv;
   }
-  var boxNumKeys = ['minPrice', 'maxPrice', 'minWinRate', 'maxApplicantsPerQuota', 'maxPerRun', 'maxDetailChecks', 'minIntervalSec', 'riskCooldownMin', 'trackIntervalMin'];
+  var boxNumKeys = ['minPrice', 'maxPrice', 'minWinRate', 'maxApplicantsPerQuota', 'maxPerRun', 'maxDetailChecks', 'minIntervalSec', 'riskCooldownMin', 'trackIntervalMin', 'memberNotifyMinPrice'];
   for (var ni = 0; ni < boxNumKeys.length; ni++) {
     var nf = boxNumKeys[ni];
     var nv = getBoxVal('jd_shiyong_' + nf);
     if (nv !== null && nv !== undefined && String(nv).trim() !== '') cfg[nf] = nv;
   }
-  var boxBoolKeys = ['autoApply', 'acceptPaid', 'acceptFreight', 'acceptPlus', 'acceptFollow', 'acceptMember', 'acceptAllRequirements', 'notifyOnEmpty', 'forceDirect', 'trackApplying'];
+  var boxBoolKeys = ['autoApply', 'acceptPaid', 'acceptFreight', 'acceptPlus', 'acceptFollow', 'acceptMember', 'acceptAllRequirements', 'notifyOnEmpty', 'forceDirect', 'trackApplying', 'notifyHighValueMember'];
   for (var bi = 0; bi < boxBoolKeys.length; bi++) {
     var bf = boxBoolKeys[bi];
     var bv = getBoxVal('jd_shiyong_' + bf);
@@ -217,6 +221,7 @@ function loadConfig() {
   cfg.minIntervalSec = Math.max(0, toNumber(cfg.minIntervalSec, 35));
   cfg.riskCooldownMin = Math.max(10, toNumber(cfg.riskCooldownMin, 120));
   cfg.trackIntervalMin = Math.max(0, Math.round(toNumber(cfg.trackIntervalMin, 120)));
+  cfg.memberNotifyMinPrice = Math.max(0, toNumber(cfg.memberNotifyMinPrice, 200));
   cfg.autoApply = toBool(cfg.autoApply, true);
   cfg.acceptPaid = toBool(cfg.acceptPaid, false);
   cfg.acceptFreight = toBool(cfg.acceptFreight, true);
@@ -227,6 +232,7 @@ function loadConfig() {
   cfg.forceDirect = toBool(cfg.forceDirect, true);
   cfg.notifyOnEmpty = toBool(cfg.notifyOnEmpty, false);
   cfg.trackApplying = toBool(cfg.trackApplying, true);
+  cfg.notifyHighValueMember = toBool(cfg.notifyHighValueMember, true);
   cfg.cookie = String(cfg.cookie || '').replace(/^cookie:\s*/i, '');
   return cfg;
 }
@@ -447,7 +453,16 @@ function formatReq(req, isJoinedMember) {
   return name;
 }
 
-function buildCandidates(feedList, cfg, nowMs, rejectedOut) {
+function buildMemberJumpUrl(item) {
+  if (!item) return '';
+  if (item.venderId) {
+    return 'https://shop.m.jd.com/member/card?venderId=' + encodeURIComponent(item.venderId) +
+      (item.shopId ? ('&shopId=' + encodeURIComponent(item.shopId)) : '');
+  }
+  return String(item.mSchema || '');
+}
+
+function buildCandidates(feedList, cfg, nowMs, rejectedOut, memberSkippedOut) {
   var out = [];
   var reject = function (title, price, reason) {
     if (Array.isArray(rejectedOut)) {
@@ -503,6 +518,17 @@ function buildCandidates(feedList, cfg, nowMs, rejectedOut) {
     });
     if (req === 11 && !isJoinedMember && !cfg.acceptMember && !cfg.acceptAllRequirements) {
       reject(title, price, '需店铺会员(未入会)');
+      if (Array.isArray(memberSkippedOut)) {
+        memberSkippedOut.push({
+          aid: aid, sku: String(raw.sku || ''), title: title, price: price,
+          supply: supply, applicants: applicants, rate: rate,
+          cat: cat, prIdx: prIdx,
+          shopName: String(raw.shopName || ''),
+          venderId: raw.venderId !== null && raw.venderId !== undefined ? String(raw.venderId) : '',
+          shopId: raw.shopId !== null && raw.shopId !== undefined ? String(raw.shopId) : '',
+          mSchema: String(raw.mSchema || '')
+        });
+      }
       continue;
     }
     var amber = (req === 2 || req === 7);
@@ -556,6 +582,7 @@ function loadState() {
   if (!s.appliedIds || typeof s.appliedIds !== 'object') s.appliedIds = {};
   if (!Array.isArray(s.history)) s.history = [];
   if (!s.pendingTrials || typeof s.pendingTrials !== 'object') s.pendingTrials = {};
+  if (!s.memberNotifiedIds || typeof s.memberNotifiedIds !== 'object') s.memberNotifiedIds = {};
   s.pendingSyncedAt = toNumber(s.pendingSyncedAt, 0);
   s.pendingInitialized = Boolean(s.pendingInitialized);
   s.appliedToday = toNumber(s.appliedToday, 0);
@@ -760,9 +787,54 @@ function saveState(s) {
       ids.sort(function (a, b) { return (s.appliedIds[a].at || 0) - (s.appliedIds[b].at || 0); });
       for (var i = 0; i < ids.length - 500; i++) delete s.appliedIds[ids[i]];
     }
+    var mIds = Object.keys(s.memberNotifiedIds || {});
+    if (mIds.length > 200) {
+      mIds.sort(function (a, b) { return (s.memberNotifiedIds[a].at || 0) - (s.memberNotifiedIds[b].at || 0); });
+      for (var j = 0; j < mIds.length - 200; j++) delete s.memberNotifiedIds[mIds[j]];
+    }
     if (s.history && s.history.length > 100) s.history = s.history.slice(-100);
     $.setdata(JSON.stringify(s), STATE_KEY);
   } catch (e) { $.log('[jd-shiyong] state save error: ' + e); }
+}
+
+// 检测并推送高价值未入会商品提醒（去重，每个商品仅提醒一次，点击通知可直达开卡页）
+function notifyHighValueMemberItems(memberSkipped, cfg, state) {
+  if (!cfg.notifyHighValueMember || !Array.isArray(memberSkipped) || !memberSkipped.length) return [];
+  var hits = [];
+  for (var i = 0; i < memberSkipped.length; i++) {
+    var m = memberSkipped[i];
+    if (!m || !m.aid) continue;
+    if (state.appliedIds[m.aid]) continue;
+    if (m.price < cfg.memberNotifyMinPrice) continue;
+    if (state.memberNotifiedIds[m.aid]) {
+      $.log('ℹ️ [高价值未入会已提醒过] ' + shortTitle(m.title) + ' (¥' + m.price + ')');
+      continue;
+    }
+    hits.push(m);
+  }
+  if (!hits.length) return [];
+  hits.sort(function (a, b) {
+    if (a.prIdx !== b.prIdx) return a.prIdx - b.prIdx;
+    return b.price - a.price;
+  });
+  var now = Date.now();
+  var firstUrl = buildMemberJumpUrl(hits[0]);
+  if (firstUrl && !$.openUrl) $.openUrl = firstUrl;
+  var msgLines = [];
+  for (var k = 0; k < hits.length; k++) {
+    var item = hits[k];
+    var url = buildMemberJumpUrl(item);
+    state.memberNotifiedIds[item.aid] = { title: shortTitle(item.title), price: item.price, at: now };
+    msgLines.push((k + 1) + '. [' + item.cat + '] ' + shortTitle(item.title) + ' ¥' + item.price +
+      (item.shopName ? ('（' + item.shopName + '）') : '') + (url ? ('\n   开卡直达: ' + url) : ''));
+  }
+  saveState(state);
+  pushNotify(
+    '京东试用',
+    '发现 ' + hits.length + ' 个高价值需入会商品（≥¥' + cfg.memberNotifyMinPrice + '）',
+    '点击通知可直达开卡，手动入会后下轮将自动申请：\n' + msgLines.join('\n')
+  );
+  return hits;
 }
 
 function shortTitle(t) {
@@ -866,7 +938,8 @@ async function run() {
   }
 
   var rejected = [];
-  var allCands = buildCandidates(feed, cfg, Date.now(), rejected);
+  var memberSkipped = [];
+  var allCands = buildCandidates(feed, cfg, Date.now(), rejected, memberSkipped);
   var cands = allCands.filter(function (c) { return !state.appliedIds[c.aid]; });
   var ledgerSkippedList = allCands.filter(function (c) { return !!state.appliedIds[c.aid]; });
   var ledgerSkipped = ledgerSkippedList.length;
@@ -887,6 +960,9 @@ async function run() {
       return '  - ' + r.title + ' (¥' + r.price + ') -> ' + r.reason;
     }).join('\n'));
   }
+
+  // 检查并推送高价值未入会商品（每个活动仅提醒一次）
+  notifyHighValueMemberItems(memberSkipped, cfg, state);
 
   // 页面加载与额度接口之间短暂随机停顿
   await $.wait(randInt(1000, 2000));
@@ -1199,6 +1275,7 @@ async function main() {
   $.notifyMsg = [];
   $.title = "";
   $.avatar = "";
+  $.openUrl = "";
   $.ckStatus = true;
   try {
     await run();
@@ -1226,7 +1303,17 @@ const isRewrite = typeof $request !== "undefined";
     $.done(isRewrite ? {} : undefined);
   });
 
-async function sendMsg(a) { a && ($.isNode() ? (notify ? await notify.sendNotify($.name, a) : $.log(a)) : $.msg($.name, $.title || "", a, { "media-url": $.avatar })) }
+async function sendMsg(a) {
+  if (!a) return;
+  if ($.isNode()) {
+    notify ? await notify.sendNotify($.name, a) : $.log(a);
+  } else {
+    var attach = {};
+    if ($.avatar) attach["media-url"] = $.avatar;
+    if ($.openUrl) attach["open-url"] = $.openUrl;
+    $.msg($.name, $.title || "", a, attach);
+  }
+}
 function debug(g, e = "debug") { "true" === $.is_debug && ($.log(`\n-----------${e}------------\n`), $.log("string" == typeof g ? g : $.toStr(g) || `debug error => t=${g}`), $.log(`\n-----------${e}------------\n`)) }
 //From xream's ObjectKeys2LowerCase
 function ObjectKeys2LowerCase(obj) { return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v])) };
